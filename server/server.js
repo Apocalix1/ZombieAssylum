@@ -307,6 +307,69 @@ async function validateEdificioPayload(db, payload, { edificioId = null } = {}) 
   return { ok: true, value: { x, y, tipo } };
 }
 
+async function assicuraAbitazioneBaseCampo(db, campo) {
+  if (!campo || !Number.isInteger(campo.pos_x) || !Number.isInteger(campo.pos_y)) return;
+  const x = campo.pos_x;
+  const y = campo.pos_y;
+
+  // La casella centrale del campo deve restare sempre edificabile/abitabile.
+  // Se una zona copre il centro, la rimuoviamo per garantire la casa base.
+  const zoneCentro = await db.all(
+    'SELECT id FROM mappa_zone WHERE ? BETWEEN x1 AND x2 AND ? BETWEEN y1 AND y2',
+    x,
+    y
+  );
+  for (const z of zoneCentro) {
+    await db.run('DELETE FROM mappa_zone WHERE id = ?', z.id);
+  }
+
+  const esistente = await db.get(
+    'SELECT id FROM mappa_edifici WHERE ? BETWEEN x AND x + w - 1 AND ? BETWEEN y AND y + h - 1 LIMIT 1',
+    x,
+    y
+  );
+
+  if (esistente) {
+    const haAbitazione = await db.get(
+      "SELECT 1 AS ok FROM mappa_attivita WHERE edificio_id = ? AND categoria = 'abitazione' LIMIT 1",
+      esistente.id
+    );
+    if (!haAbitazione) {
+      const primoPiano = await db.get('SELECT piano FROM mappa_piani WHERE edificio_id = ? ORDER BY piano ASC LIMIT 1', esistente.id);
+      if (primoPiano) {
+        await db.run(
+          "INSERT INTO mappa_attivita (edificio_id, piano, categoria, qualita) VALUES (?, ?, 'abitazione', NULL)",
+          esistente.id,
+          primoPiano.piano
+        );
+        // Se nasceva commerciale puro, diventa misto dopo l'aggiunta dell'abitazione.
+        await db.run("UPDATE mappa_edifici SET tipo = 'misto' WHERE id = ? AND tipo = 'commerciale'", esistente.id);
+      }
+    }
+    return;
+  }
+
+  const nomeAbitazione = `Abitazione base ${campo.nome || ''}`.trim();
+  const r = await db.run(
+    'INSERT INTO mappa_edifici (x, y, nome, tipo, w, h) VALUES (?, ?, ?, ?, 1, 1)',
+    x,
+    y,
+    nomeAbitazione,
+    'appartamenti'
+  );
+  await db.run(
+    'INSERT INTO mappa_piani (edificio_id, piano, tipo, esplorato, loot_json, grado) VALUES (?, 1, ?, 1, ?, ?)',
+    r.lastID,
+    'abitazione',
+    '{}',
+    10
+  );
+  await db.run(
+    "INSERT INTO mappa_attivita (edificio_id, piano, categoria, qualita) VALUES (?, 1, 'abitazione', NULL)",
+    r.lastID
+  );
+}
+
 async function createSession(db, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -478,6 +541,7 @@ app.post('/api/campi', authenticateUser, requireMaster, async (req, res) => {
     await db.run('INSERT INTO magazzini (campo_base_id, data) VALUES (?, ?)', result.lastID, JSON.stringify(magazzinoVuoto()));
     const campo = await db.get('SELECT * FROM campi_base WHERE id = ?', result.lastID);
     await assicuraAreaCampo(db, campo);
+    await assicuraAbitazioneBaseCampo(db, campo);
     res.json({ campo });
   } catch (error) {
     if (error.message.includes('UNIQUE constraint failed')) {
@@ -515,6 +579,7 @@ app.put('/api/campi/:id/posizione', authenticateUser, requireMaster, async (req,
     );
     const updated = await db.get('SELECT * FROM campi_base WHERE id = ?', id);
     await assicuraAreaCampo(db, updated);
+    await assicuraAbitazioneBaseCampo(db, updated);
     res.json({ campo: updated });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -550,6 +615,7 @@ app.put('/api/campi/:id', authenticateUser, requireMaster, async (req, res) => {
     await db.run('UPDATE campi_base SET nome = ?, pos_x = ?, pos_y = ?, raggio = ? WHERE id = ?', nome, x, y, raggio, id);
     const updated = await db.get('SELECT * FROM campi_base WHERE id = ?', id);
     await assicuraAreaCampo(db, updated);
+    await assicuraAbitazioneBaseCampo(db, updated);
     invalidaConoscenza();
     res.json({ campo: updated });
   } catch (error) {

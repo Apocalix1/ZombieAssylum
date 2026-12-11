@@ -2,17 +2,18 @@ export {party };
 import { magazzino, party as stateParty } from "../state.js";
 import{puoIniziareAzione} from "./cibo_e_acqua-ui.js";
 import "../logic/studio.js";
-import { Personaggio, syncPartyFromServer, salvaPersonaggioCloud,fetchUserCharacters, apiUrl, buildAuthHeaders, refreshPartyListeners } from "../logic/logic.js";
+import { Personaggio, syncPartyFromServer, salvaPersonaggioCloud, fetchUserCharacters, apiUrl, buildAuthHeaders, refreshPartyListeners, fermaSincronizzazioneCompleta } from "../logic/logic.js";
 import { processAutomaticActions} from "./cibo_e_acqua-ui.js";
 import "../ui/magazzino-ui.js";
 import { getPendingDeadIds,queueCommand, processPendingCommands, syncStatiDalServer, syncDocumentiDalServer } from "../logic/logic.js";
 import { registraEventoCampoCorrente } from "../logic/campo.js";
-import { Personaggio, syncPartyFromServer, salvaPersonaggioCloud, fetchUserCharacters, apiUrl, buildAuthHeaders, refreshPartyListeners, fermaSincronizzazioneCompleta } from "../logic/logic.js";
 const party = stateParty;
 
 // Esposizioni Globali per compatibilità con HTML inline e altri script non-modulari
 window.showLobbyScreen = showLobbyScreen;
 window.apriScheda = apriScheda;
+window.chiudiScheda = chiudiScheda;
+window.renderCharacterList = renderCharacterList;
 window.chiudiModal = chiudiModal;
 window.assistenzaSelezionata = null;
 window.mostraNotificaInAlto = mostraNotificaInAlto;
@@ -50,6 +51,154 @@ function findPerkData(nomePerk, preferisciRobot = false) {
 function chiudiModal(id) {
     const el = document.getElementById(id);
     if (el) el.style.display = 'none';
+}
+
+function chiudiScheda() {
+    chiudiModal('modal-scheda');
+}
+
+function apriScheda(idx) {
+    const p = party[idx];
+    if (!p) return;
+
+    const nomeEl = document.getElementById('scheda-nome');
+    const statsEl = document.getElementById('scheda-stats');
+    const bioEl = document.getElementById('scheda-bio');
+    const modalEl = document.getElementById('modal-scheda');
+    if (!nomeEl || !statsEl || !bioEl || !modalEl) return;
+
+    const isRobot = !!p.isRobot;
+    const staminaMax = Number(p.staminaMax ?? 10);
+    const stamina = Number(p.staminaAttuale ?? 0);
+    const lingua = Array.isArray(p.lingueConosciute) && p.lingueConosciute.length
+        ? p.lingueConosciute.join(', ')
+        : 'Nessuna';
+    const perks = Array.isArray(p.perks) && p.perks.length
+        ? p.perks.map(perk => (typeof perk === 'string' ? perk : perk?.nome || 'Perk sconosciuto')).join(', ')
+        : 'Nessuno';
+
+    nomeEl.textContent = p.nome || 'Sopravvissuto';
+    statsEl.innerHTML = `
+        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:8px; text-align:left;">
+            <div><strong>Forza:</strong> ${p.forza ?? 0}</div>
+            <div><strong>Destrezza:</strong> ${p.destrezza ?? 0}</div>
+            <div><strong>Costituzione:</strong> ${p.costituzione ?? 0}</div>
+            <div><strong>Intelligenza:</strong> ${p.intelligenza ?? 0}</div>
+            <div><strong>Saggezza:</strong> ${p.saggezza ?? 0}</div>
+            <div><strong>Carisma:</strong> ${p.carisma ?? 0}</div>
+            <div><strong>Stamina:</strong> ${stamina.toFixed(1)} / ${staminaMax}</div>
+            <div><strong>CA:</strong> ${p.CA ?? 0}</div>
+            ${isRobot
+                ? `<div><strong>PF Robotici:</strong> ${p.robotPF ?? 0} / ${p.robotPFMax ?? 0}</div>
+                   <div><strong>Batteria:</strong> ${Number(p.batteryHours ?? 0).toFixed(1)}h / ${Number(p.batteryHoursMax ?? 0).toFixed(0)}h</div>`
+                : `<div><strong>PF Reali:</strong> ${p.puntiFeritaReali ?? 0} / ${p.puntiFeritaRealiMax ?? 0}</div>
+                   <div><strong>Fame:</strong> ${Number(p.fame ?? 0).toFixed(1)} / 14</div>
+                   <div><strong>Sete:</strong> ${Number(p.sete ?? 0).toFixed(1)} / 4</div>
+                   <div><strong>Sonno:</strong> ${Number(p.sonno ?? 0).toFixed(1)} / 8</div>`}
+        </div>
+    `;
+
+    bioEl.innerHTML = `
+        <div style="text-align:left; margin-top:10px;">
+            <p><strong>Proprietario:</strong> ${p.ownerUsername || 'N/D'}</p>
+            <p><strong>Competenze:</strong> ${Array.isArray(p.competenze) && p.competenze.length ? p.competenze.join(', ') : 'Nessuna'}</p>
+            <p><strong>Lingue:</strong> ${lingua}</p>
+            <p><strong>Perk:</strong> ${perks}</p>
+        </div>
+    `;
+
+    modalEl.style.display = 'block';
+}
+
+function escapeHtml(text) {
+    return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function escapeJsString(text) {
+    return String(text ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+async function renderCharacterList() {
+    const container = document.getElementById('lobby-characters');
+    if (!container) return;
+
+    const user = getCurrentUser();
+    if (!user) {
+        container.innerHTML = '<div style="color:#aaa; text-align:center;">Accedi per visualizzare i personaggi.</div>';
+        return;
+    }
+
+    let serverChars = [];
+    if (user.token && user.role !== 'ospite') {
+        serverChars = await fetchUserCharacters();
+    }
+
+    const key = `user_chars_${user.username}`;
+    const localNames = JSON.parse(localStorage.getItem(key) || '[]');
+    const byName = new Map();
+
+    for (const c of serverChars) {
+        const nome = c?.nome || c?.data?.nome;
+        if (nome) byName.set(nome, c);
+    }
+    for (const nome of localNames) {
+        if (!byName.has(nome)) {
+            byName.set(nome, { nome, id: null, status: 'locale', data: { nome } });
+        }
+    }
+
+    const chars = Array.from(byName.values())
+        .sort((a, b) => String(a?.nome || a?.data?.nome || '').localeCompare(String(b?.nome || b?.data?.nome || ''), 'it'));
+
+    window._lobbyCharsById = {};
+    for (const c of chars) {
+        if (c?.id != null) window._lobbyCharsById[c.id] = c;
+    }
+
+    if (!chars.length) {
+        container.innerHTML = '<div style="color:#aaa; text-align:center;">Nessun personaggio disponibile. Creane uno per iniziare.</div>';
+        return;
+    }
+
+    container.innerHTML = chars.map(ch => {
+        const nome = ch?.nome || ch?.data?.nome || 'Sconosciuto';
+        const status = (ch?.status || '').toLowerCase();
+        const campoBaseIdRaw = ch?.campo_base_id ?? ch?.campoBaseId ?? ch?.data?.campoBaseId;
+        const campoBaseId = Number.isFinite(Number(campoBaseIdRaw)) ? Number(campoBaseIdRaw) : null;
+        const isDead = status === 'morto';
+        const isActive = !isDead && status === 'vivo' && Number.isInteger(campoBaseId);
+        const isWaiting = !isDead && !isActive;
+
+        let statoHtml = '<span style="color:#95a5a6;">In attesa</span>';
+        if (isDead) statoHtml = '<span style="color:#c0392b;">Morto</span>';
+        if (isActive) statoHtml = '<span style="color:#27ae60;">In gioco</span>';
+
+        let azioni = '';
+        if (isActive && ch.id != null) {
+            azioni += `<button class="btn-hero" onclick="entraInGiocoDaLobby('${escapeJsString(nome)}', ${Number(ch.id)})">🎮 Entra</button>`;
+        } else if (isWaiting && ch.id != null && typeof window.riattivaPersonaggioInAttesa === 'function') {
+            azioni += `<button class="btn-hero" onclick="riattivaPersonaggioInAttesa('${escapeJsString(nome)}', ${Number(ch.id)})">♻️ Rimanda in gioco</button>`;
+        } else if (!isDead) {
+            azioni += `<button class="btn-hero" onclick="mandaInGiocoDaLobby('${escapeJsString(nome)}')">🚀 Manda in gioco</button>`;
+        }
+
+        azioni += ` <button class="btn-big btn-cancel" onclick="eliminaPersonaggioLobby('${escapeJsString(nome)}', ${ch.id != null ? Number(ch.id) : 'null'}, ${isActive ? 'true' : 'false'})">🗑️ Elimina</button>`;
+
+        return `
+            <div style="background:#111; border:1px solid #333; border-radius:8px; padding:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+                    <strong>${escapeHtml(nome)}</strong>
+                    <span style="font-size:0.85rem;">${statoHtml}</span>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">${azioni}</div>
+            </div>
+        `;
+    }).join('');
 }
 
 document.getElementById('overlay')?.addEventListener('click', function() {
@@ -890,7 +1039,7 @@ function renderRiorganizzaModal(idx) {
     if (!azioni.length) html += `<div style="color:#888;">Nessuna azione programmata.</div>`;
     azioni.forEach((a, i) => {
         html += `<div style="display:flex; justify-content:space-between; align-items:center; background:#111; padding:8px; border:1px solid #333;">
-            <span>${i === 0 && a.corrente ? '▶️ ' : ''}${a.tipo.toUpperCase()}${a.subject ? ' ' + a.subject : ''}${a.ricettaNome ? ' ' + a.ricettaNome : ''}${a.nomeRicetta ? ' ' + a.nomeRicetta : ''} (${a.oreRimanenti}h)${a.corrente ? ' <small style="color:#888;">(in corso)</small>' : ''}</span>
+            <span>${i === 0 && a.corrente ? '▶️ ' : ''}${a.tipo.toUpperCase()}${a.subject ? ' ' + a.subject : ''}${a.ricettaNome ? ' ' + a.nomeRicetta : ''} (${a.oreRimanenti}h)${a.corrente ? ' <small style="color:#888;">(in corso)</small>' : ''}</span>
             <div style="display:flex; gap:4px;">
                 <button ${i <= 1 ? 'disabled' : ''} onclick="window.spostaAzione(${idx}, ${i}, -1)">▲</button>
                 <button ${i === 0 || i === azioni.length - 1 ? 'disabled' : ''} onclick="window.spostaAzione(${idx}, ${i}, 1)">▼</button>
@@ -978,7 +1127,10 @@ window.disegnaModificatori = disegnaModificatori;
 function hasPerk(personaggio, perk) {
     if (!personaggio) return false;
     if (Array.isArray(personaggio.perks)) {
-        return personaggio.perks.some(p => perkNamesMatch(typeof p === 'string' ? p : p?.nome, perk));
+        return personaggio.perks.some(p => {
+            const nome = typeof p === 'string' ? p : p?.nome;
+            return perkNamesMatch(getPerkBaseName(nome), perk);
+        });
     }
     return false;
 }
@@ -1115,7 +1267,7 @@ window.masterSetMagazzino = async function(key) {
     if (typeof window.updateMagazzinoFields === 'function') {
         await window.updateMagazzinoFields(fields);
         // Aggiorna il valore visualizzato
-        const newVal = key.startsWith('medici_')
+        const newVal = key.startsWith('medici')
             ? magazzino.materialiMedici?.[key.replace('medici_', '')]
             : magazzino[key];
         input.value = newVal || 0;
@@ -1421,7 +1573,7 @@ function eseguiAzioneProposta(prop) {
             if (!destinatario.azioneCorrente) {
                 const modCar = mittente.getStatDettagliata('Carisma').mod;
                 destinatario.azioneCorrente = {
-                    tipo: 'intrattenuto_musica',
+                    tipo: 'intrattieni_musica',
                     modCar: mittente.getStatDettagliata('Carisma').mod,
                     oreTotali: 2,
                     oreRimanenti: 2
@@ -1624,20 +1776,7 @@ async function passaTempoGlobale() {
 
 
 // --- AGGIORNAMENTO INTERFACCIA PRINCIPALE ---
-window.aggiungiPersonaggioAlParty = function(p) {
-    if (!p) return;
-    // Evita duplicati (per id se presente, altrimenti per nome)
-    const isDuplicate = p.id != null
-        ? party.some(char => char.id === p.id)
-        : party.some(char => char.nome === p.nome);
-    if (!isDuplicate) {
-        party.push(p);
-        aggiornaInterfaccia();
-    }
-};
-
 export function aggiornaInterfaccia() {
-    window.aggiornaInterfaccia = aggiornaInterfaccia;
     if (window._isUpdatingUI) return;
     window._isUpdatingUI = true;
     try {
@@ -1949,7 +2088,9 @@ export function aggiornaInterfaccia() {
     } finally {
         window._isUpdatingUI = false;
     }
-};
+}
+
+window.aggiornaInterfaccia = aggiornaInterfaccia;
 
 window.apriIntrattieniModal = function(idx) {
     const leader = party[idx];
@@ -2065,7 +2206,7 @@ function renderAiutoModal() {
     html += '<div style="display:grid; gap:10px;">';
     party.forEach((p, idx) => {
         const canHelpStudy = p.azioneCorrente && p.azioneCorrente.tipo === 'studio-libro' && p.hasCompetenza && p.hasCompetenza(p.azioneCorrente.subject);
-        const hasStudyCandidate = party.some(target => target !== p && target.azioneCorrente && target.azioneCorrente.tipo === 'studio-libro');
+        const hasStudyCandidate = party.some(target => target.azioneCorrente && target.azioneCorrente.tipo === 'studio-libro');
         const canHelpMedicine = p.livelloMedicina >= 1;
         const canHelpAlchemy = hasNaturaSupport(p);
         html += `<div style="background:#111; padding:12px; border:1px solid #333; border-radius:6px;">
@@ -2103,7 +2244,7 @@ window.rimuoviCadaverePersonaggio = function(idx) {
     aggiornaInterfaccia();
 };
 
-window.inserisciBatterieStazione = function(idx) {
+window.inserisciBatterieStazione = function(idx, chiave, quantita) {
     const p = party[idx];
     if (!p || !magazzino.stazioneRicarica) return;
     const disponibiliBase = magazzino.batterie || 0;
@@ -2160,7 +2301,7 @@ function assorbiMagia(idx) {
     const candidati = [
         ...(p.inventario.oggettiMagiciPersonali || []).map(i => ({ ...i, luogo: 'personale' })),
         ...((magazzino.oggettiMagiciIstanze || [])).map(i => ({ ...i, luogo: 'base' }))
-    ];
+    ].filter(d => personaggioConosceLingua(p, d.lingua) || (d.traduzioni || []).some(l => personaggioConosceLingua(p, l)));
 
     if (candidati.length > 0) {
         let scelta = candidati[0];
@@ -2243,7 +2384,9 @@ function scheduleDinamo(idx, ore) {
 
 function completeDinamo(p, ore) {
     let totBatterie = 0;
-    for (let i = 0; i < ore; i++) totBatterie += rollDice(1, 4);
+    for (let i = 0; i < ore; i++) {
+        totBatterie += rollDice(1, 4);
+    }
     p.initInventarioBase();
     p.inventario.batterie = (p.inventario.batterie || 0) + totBatterie;
     const staminaDaConsumare = Math.ceil(ore / 2);
@@ -2311,12 +2454,12 @@ function allenamento(idx) {
     const categorie = ['Archi', 'Balestre', 'Armi con l\'asta', 'Lame leggere', 'Armi da fuoco', 'Rampini e fruste', 'Mazze e armi contundenti'];
     const giornoAttuale = Math.floor(oreTotali / 24);
     const oraAttuale = Math.floor(oreTotali % 24);
-    const gratuite = p.calcolaOreAllenamentoGratuite(giornoAttuale);
-    const rimanenti = Math.max(0, gratuite - p.oreAllenamento);
+    const gratuite = p.calcolaOreRiposoGratuite(giornoAttuale);
+    const rimanenti = Math.max(0, gratuite - p.oreRiposo);
     
     let html = `<div style="margin-bottom:12px; color:#ddd;">
     <p><strong>${p.nome}</strong></p>
-    <p>Ore allenamento gratuite oggi: <span style="color:#2ecc71">${rimanenti}/${gratuite}</span></p>
+    <p>Ore riposo gratuite oggi: <span style="color:#2ecc71">${rimanenti}/${gratuite}</span></p>
     ${p.isRobot
         ? `<p>🔋 Batteria Arcana: ${Number(p.batteryHours || 0).toFixed(1)}h / ${Number(p.batteryHoursMax || 0).toFixed(0)}h</p>`
         : `<p>Stamina attuale: ${p.staminaAttuale}/${p.staminaMax}</p>`}
@@ -2326,8 +2469,8 @@ function allenamento(idx) {
     
     categorie.forEach(cat => {
         const pca = p.pca[cat] || 0;
-        html += `<div style="background:#222; padding:8px; border:1px solid #333; border-radius:4px;">
-            <div style="margin-bottom:6px;"><strong>${cat}</strong> - PCA: ${pca.toFixed(1)}</div>
+        html += `<div style="background:#222; padding:10px; border:1px solid #333; border-radius:4px;">
+            <div style="margin-bottom:8px;"><strong>${cat}</strong> - PCA: ${pca.toFixed(1)}</div>
             <div style="display:flex; gap:4px; align-items:center; margin-bottom:4px;">
                 <input type="number" id="ore-${cat}" min="1" value="1" style="width:60px; padding:4px;">
                 <button class="btn-big" style="flex:1;" onclick="scheduleAllenamento(${idx}, '${cat}')">Programma</button>
@@ -2377,7 +2520,7 @@ function scheduleAllenamento(idx, categoria) {
     };
 
     if (p.azioneCorrente) {
-        if (confirm(`${p.nome} sta già facendo un'altra azione. Vuoi mettere questo allenamento in coda?`)) {
+        if (confirm(`${p.nome} sta già facendo un'altra azione. Vuoi metterlo in coda?`)) {
             p.codaAzioni.push(nuovaAzione);
         }
     } else {
@@ -2474,9 +2617,9 @@ function visualizzaPerk(idx) {
             <p style="color:#ff9800; font-weight:bold; margin-bottom:8px;">MAESTRIE SBLOCCATE (${maestrieEffettive.length})</p>`;
         maestrieEffettive.forEach(m => {
             const descrizioneTratto = SKILL_SYSTEM.masteryDescriptions[m] || "Nessun effetto speciale registrato.";
-            html += `<div style="background:#111; padding:8px; margin-bottom:6px; border-left:3px solid #ff9800; border-radius:3px; text-align:left;">
+            html += `<div style="background:#111; padding:6px; margin-bottom:6px; border-left:3px solid #ff9800; border-radius:3px; text-align:left;">
                 <div style="color:#ff9800; font-weight:bold; margin-bottom:2px;">⭐ ${m} (Livello 2)</div>
-                <div style="color:#ccc; font-size:0.85rem; font-style:italic;">${descrizioneTratto}</div>
+                <div style="color:#ccc; font-size:0.9rem;">${descrizioneTratto}</div>
             </div>`;
         });
         html += `</div>`;
@@ -2561,1340 +2704,3 @@ function visualizzaPerk(idx) {
     content.innerHTML = html;
     modal.style.display = 'block';
 }
-
-window.apriDecifra = function(idx) {
-    const p = party[idx];
-    if (!p) return;
-
-    const documenti = [
-        ...(p.documenti || []).map(d => ({ ...d, fonte: 'personaggio' })),
-        ...(window.archivedDocuments || []).map(d => ({ ...d, fonte: 'biblioteca' }))
-    ].filter(d => personaggioConosceLingua(p, d.lingua) || (d.traduzioni || []).some(l => personaggioConosceLingua(p, l)));
-
-    let modal = document.getElementById('modal-decifra');
-    if (!modal) {
-        modal = document.createElement('div');
-        modal.id = 'modal-decifra';
-        modal.className = 'modal';
-        document.body.appendChild(modal);
-    }
-
-    if (documenti.length === 0) {
-        modal.innerHTML = `<div class="modal-content"><h2 style="color:#8e44ad;">🔤 Decifra</h2>
-            <p style="color:#aaa;">${p.nome} non ha documenti leggibili da tradurre.</p>
-            <div class="modal-footer"><button class="btn-big btn-cancel" onclick="chiudiModal('modal-decifra')">CHIUDI</button></div></div>`;
-        modal.style.display = 'block';
-        return;
-    }
-
-    const lingueTarget = (p.lingue || []).filter(l => !['comune', 'verdum'].includes(l.toLowerCase()));
-
-    modal.innerHTML = `
-        <div class="modal-content" style="max-width:520px;">
-            <h2 style="color:#8e44ad;">🔤 Decifra un Documento</h2>
-            <div style="margin-bottom:10px; text-align:left;">
-                <label style="color:#ccc;">Documento:</label>
-                <select id="decifra-doc-select" style="width:100%; background:#222; color:white; border:1px solid #444; padding:6px;">
-                    ${documenti.map((d, i) => `<option value="${i}">${d.titolo} (${d.lingua})</option>`).join('')}
-                </select>
-            </div>
-            <div style="margin-bottom:10px; text-align:left;">
-                <label style="color:#ccc;">Traduci in:</label>
-                <select id="decifra-lingua-select" style="width:100%; background:#222; color:white; border:1px solid #444; padding:6px;">
-                    ${lingueTarget.length ? lingueTarget.map(l => `<option value="${l}">${l}</option>`).join('') : `<option value="">${p.nome} non conosce altre lingue</option>`}
-                </select>
-            </div>
-            <div class="modal-footer">
-                <button class="btn-big btn-cancel" onclick="chiudiModal('modal-decifra')">ANNULLA</button>
-                <button class="btn-big btn-confirm" onclick="confermaDecifra(${idx})">TRADUCI</button>
-            </div>
-        </div>`;
-    modal._documenti = documenti;
-    modal.style.display = 'block';
-};
-
-window.confermaDecifra = async function(idx) {
-    const p = party[idx];
-    const modal = document.getElementById('modal-decifra');
-    const docIdx = parseInt(document.getElementById('decifra-doc-select').value);
-    const linguaTarget = document.getElementById('decifra-lingua-select').value;
-    if (!linguaTarget) { alert(`${p.nome} non conosce altre lingue in cui tradurre.`); return; }
-
-    const rif = modal._documenti[docIdx];
-    if (!rif) return;
-
-    let originale = rif.fonte === 'personaggio'
-        ? (p.documenti || []).find(d => d.id === rif.id)
-        : (window.archivedDocuments || []).find(d => d.id === rif.id);
-    if (!originale) return;
-
-    originale.traduzioni = originale.traduzioni || [];
-    if (originale.lingua !== linguaTarget && !originale.traduzioni.includes(linguaTarget)) {
-        originale.traduzioni.push(linguaTarget);
-    }
-
-    // Persisti sul server
-    try {
-        await fetch(apiUrl(`/api/documenti/${originale.id}/traduci`), {
-            method: 'PUT',
-            headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ lingua: linguaTarget })
-        });
-    } catch (e) {
-        console.warn('Traduzione non sincronizzata col server:', e);
-    }
-
-    mostraNotificaInAlto(`${p.nome} ha tradotto "${originale.titolo}" anche in ${linguaTarget}. Ora è leggibile in entrambe le lingue.`, 'successo');
-    chiudiModal('modal-decifra');
-    if (rif.fonte === 'personaggio') window.apriDocumentiPersonaggio(idx);
-    else apriBiblioteca();
-};
-
-window.rinominaDocumentoArchiviato = async function(docId) {
-    const doc = (window.archivedDocuments || []).find(d => d.id === docId);
-    if (!doc) return;
-    const nuovoTitolo = prompt('Nuovo nome per il documento:', doc.titolo);
-    if (!nuovoTitolo || !nuovoTitolo.trim()) return;
-    try {
-        const res = await fetch(apiUrl(`/api/documenti/${docId}/rinomina`), {
-            method: 'PUT',
-            headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ titolo: nuovoTitolo.trim() })
-        });
-        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Errore server');
-        doc.titolo = nuovoTitolo.trim();
-        apriBiblioteca();
-        mostraNotificaInAlto('Documento rinominato.', 'successo');
-    } catch (e) {
-        alert('Errore rinomina: ' + e.message);
-    }
-};
-
-function pianificaAzione(idx, tipo, bookId = null, subject = null, bookTitle = null, ore = null, teacherName = null) {
-    const p = party[idx];
-    if (!puoIniziareAzione(p, tipo)) return;
-    let plannedHours;
-    if (tipo === 'studio-libro' || tipo === 'studio-lingua') {
-    if (!bookId || !ore) return;
-        plannedHours = ore;
-    } else {
-        const defaultHours = tipo === 'dormi' ? '8' : '1';
-        plannedHours = prompt(`Quante ore vuoi dedicare a: ${tipo.toUpperCase()}?`, defaultHours);
-        plannedHours = parseFloat(plannedHours);
-        if (isNaN(plannedHours) || plannedHours <= 0) return;
-        if (tipo === 'dormi') {
-            const maxRiposo = p.maxOreRiposo || 24;
-            if (plannedHours > maxRiposo) {
-                if (!confirm(`Con la tua fame/sete puoi riposare al massimo ${maxRiposo} ore. Ridurre a ${maxRiposo}?`)) return;
-                plannedHours = maxRiposo;
-            }
-        }
-    }
-
-    const nuovaAzione = { tipo: tipo, oreTotali: plannedHours, oreRimanenti: plannedHours };
-        if (tipo === 'studio-libro') {
-        nuovaAzione.bookId = bookId;
-        nuovaAzione.subject = subject;
-        nuovaAzione.bookTitle = bookTitle;
-        nuovaAzione.teacherName = teacherName;
-    } else if (tipo === 'studio-lingua') {
-        nuovaAzione.bookId = bookId;
-        nuovaAzione.subject = subject;
-        nuovaAzione.linguaTarget = bookTitle;
-    }
-    // ASMATICO: riposo breve (<8h) limita il recupero stamina a meno che non si usino risorse
-    if (p.hasPerk && p.hasPerk('Asmatico') && plannedHours < 8 && !p._asmaShortRestBoost) {
-        const vuoleBoost = confirm(`${p.nome} è Asmatico: durante un riposo breve recupererà al massimo 2 tacche di Stamina.\nVuoi usare 10 risorse mediche di base per superare questo limite?`);
-        if (vuoleBoost) {
-            p.usaRecuperoAsmatico();
-        }
-    }
-
-    if (p.azioneCorrente) {
-        if (confirm(`${p.nome} sta già facendo altro. Vuoi metterlo in coda?`)) {
-            p.codaAzioni.push(nuovaAzione);
-        }
-    } else {
-        p.azioneCorrente = nuovaAzione;
-    }
-    // Salva subito dopo la modifica
-    salvaPersonaggio(p);
-    aggiornaInterfaccia();
-}
-
-function toggleFinoAllUltimo(idx) {
-    const p = party[idx];
-    p.finoAllUltimoActive = !p.finoAllUltimoActive;
-    renderSpedizioneModal();
-    aggiornaInterfaccia();
-}
-
-function rollD20WithAdv(advantage, disadvantage, svantaggioDoppio = false) {
-    if (advantage && !disadvantage) {
-        const a = rollDice(1,20);
-        const b = rollDice(1,20);
-        return Math.max(a, b);
-    }
-    if (disadvantage && !advantage) {
-        const a = rollDice(1,20);
-        const b = rollDice(1,20);
-        const res = Math.min(a, b);
-        if (svantaggioDoppio) {
-            // Qui potremmo voler tirare un terzo dado se svantaggioDoppio fosse interpretato così,
-            // ma la descrizione dice "si tira con svantaggio E si sottrae il bonus competenza".
-            // Quindi il bonus competenza è già sottratto nel modificatore.
-        }
-        return res;
-    }
-    return rollDice(1,20);
-}
-
-window.apriCuraMalattia = function(idx) {
-    const medico = party[idx];
-    if (!medico) return;
-    
-    let html = `<p style="margin-bottom:10px;">Chi deve curare ${medico.nome}?</p>`;
-    party.forEach((paziente, pIdx) => {
-        if (paziente.isMalato() && paziente.malattia.diagnosiEffettuata) {
-            html += `<button class="btn-big" style="margin-bottom:5px; background:#27ae60;" onclick="window.iniziaCuraMalattia(${idx}, ${pIdx}); chiudiModal('modal-risorse');">${paziente.nome} (Grado ${paziente.getGradoMalattia()})</button>`;
-        }
-    });
-    
-    if (html.includes('Grado')) {
-        document.getElementById('risorse-titolo').innerText = "CURA MALATTIA";
-        document.getElementById('risorse-content').innerHTML = html;
-        document.getElementById('modal-risorse').style.display = 'block';
-    } else {
-        alert("Nessun personaggio ha una diagnosi effettuata per essere curato.");
-    }
-};
-
-window.apriDiagnosiMalattia = function(idx) {
-    const medico = party[idx];
-    if (!medico) return;
-    
-    let html = `<p style="margin-bottom:10px;">Chi deve diagnosticare ${medico.nome}?</p>`;
-    party.forEach((paziente, pIdx) => {
-        if (paziente.isMalato()) {
-            html += `<button class="btn-big" style="margin-bottom:5px; background:#2980b9;" onclick="window.diagnosticaMalattia(${idx}, ${pIdx}); chiudiModal('modal-risorse');">${paziente.nome} (Grado ${paziente.getGradoMalattia()})</button>`;
-        }
-    });
-    
-    if (html.includes('Grado')) {
-        document.getElementById('risorse-titolo').innerText = "DIAGNOSTICA MALATTIA";
-        document.getElementById('risorse-content').innerHTML = html;
-        document.getElementById('modal-risorse').style.display = 'block';
-    } else {
-        alert("Nessun altro personaggio è malato.");
-    }
-};
-
-window.apriAumentaFollia = function(idx) {
-    const p = party[idx];
-    if (!p) return;
-
-    const modal = document.getElementById('modal-follia');
-    const content = document.getElementById('follia-content');
-
-    content.innerHTML = `
-        <div style="margin-bottom:15px; border-bottom:1px solid #444; padding-bottom:10px;">
-            <p><strong>Personaggio:</strong> ${p.nome}</p>
-            <p><strong>Follia Attuale:</strong> ${p.follia || 0}</p>
-            <p><strong>Sintomi:</strong> <span style="color:#e74c3c;">${p.folliaSintomi || "1-8 nessun sintomo"}</span></p>
-        </div>
-
-        <p style="font-size:0.9em; color:#aaa; margin-bottom:10px;">Di quanto vuoi aumentare la follia?</p>
-        <div style="font-size:0.8em; color:#888; margin-bottom:10px; line-height:1.6;">
-            <div>1d4 → Fastidio / perk</div>
-            <div>2d4 → Evento disturbante</div>
-            <div>3d4 → Trauma</div>
-            <div>4d4 → Trauma generazionale</div>
-        </div>
-
-        <div style="display:grid; gap:8px;">
-            <button class="btn-big" style="background:#f1c40f; color:#111;" onclick="applicaFolliaDiretta(${idx}, 1)">1d4 — Fastidio/perk</button>
-            <button class="btn-big" style="background:#e67e22;" onclick="applicaFolliaDiretta(${idx}, 2)">2d4 — Evento disturbante</button>
-            <button class="btn-big" style="background:#d35400;" onclick="applicaFolliaDiretta(${idx}, 3)">3d4 — Trauma</button>
-            <button class="btn-big" style="background:#c0392b;" onclick="applicaFolliaDiretta(${idx}, 4)">4d4 — Trauma generazionale</button>
-        </div>
-
-        <div style="margin-top:12px; border-top:1px solid #333; padding-top:10px;">
-            <button class="btn-big" style="width:100%; background:#8e44ad;" onclick="applicaFolliaCustom(${idx})">Inserisci un numero a scelta</button>
-        </div>
-
-        <div style="margin-top:12px; border-top:1px solid #333; padding-top:10px; display:grid; gap:8px;">
-            <label style="font-size:0.85em; color:#aaa;">Riduci follia:</label>
-            <input type="number" id="riduci-follia-custom-${idx}" min="1" value="1" style="width:100%; background:#222; color:white; border:1px solid #444; padding:6px;">
-            <button class="btn-big" style="width:100%; background:#27ae60;" onclick="window.riduciFolliaDiretta(${idx}, document.getElementById('riduci-follia-custom-${idx}').value)">Riduci follia</button>
-        </div>
-
-        <div style="margin-top:16px; font-size:0.8em; color:#888;">
-            <p><i>Nota: questa Follia è inflitta direttamente, senza alcuna riduzione da Carisma o altri modificatori.</i></p>
-        </div>
-    `;
-
-    modal.style.display = 'block';
-};
-
-window.applicaFolliaDiretta = function(idx, numDadi) {
-    const p = party[idx];
-    if (!p) return;
-    const tiro = rollDice(numDadi, 4);
-    p.follia = Math.min(20, (p.follia || 0) + tiro);
-    if (typeof p.aggiornaSintomiFollia === 'function') p.aggiornaSintomiFollia();
-
-    mostraNotificaInAlto(`🧠 ${p.nome}: Follia +${tiro} (${numDadi}d4). Totale: ${p.follia}.`, 'pericolo');
-    document.getElementById('modal-follia').style.display = 'none';
-    salvaPersonaggioCloud(p);
-    aggiornaInterfaccia();
-};
-
-window.applicaFolliaCustom = function(idx) {
-    const p = party[idx];
-    if (!p) return;
-    const input = prompt(`Di quanti punti Follia vuoi aumentare ${p.nome}?`, '1');
-    const quantita = parseInt(input);
-    if (isNaN(quantita) || quantita <= 0) return;
-    p.follia = Math.min(20, (p.follia || 0) + quantita);
-    if (typeof p.aggiornaSintomiFollia === 'function') p.aggiornaSintomiFollia();
-
-    mostraNotificaInAlto(`🧠 ${p.nome}: Follia +${quantita}. Totale: ${p.follia}.`, 'pericolo');
-    document.getElementById('modal-follia').style.display = 'none';
-    salvaPersonaggioCloud(p);
-    aggiornaInterfaccia();
-};
-
-window.riduciFolliaDiretta = function(idx, quantitaManuale = null) {
-    const p = party[idx];
-    if (!p) return;
-    const input = quantitaManuale !== null ? quantitaManuale : prompt(`Di quanti punti vuoi ridurre la Follia di ${p.nome}?`, '1');
-    const quantita = parseInt(input);
-    if (isNaN(quantita) || quantita <= 0) return;
-    const ridotta = typeof p.riduciFollia === 'function' ? p.riduciFollia(quantita, 'master') : Math.max(0, (p.follia || 0) - quantita);
-    if (typeof p.aggiornaSintomiFollia === 'function') p.aggiornaSintomiFollia();
-    mostraNotificaInAlto(`🧠 ${p.nome}: Follia -${ridotta}. Totale: ${p.follia}.`, 'successo');
-    if (document.getElementById('modal-follia')) document.getElementById('modal-follia').style.display = 'none';
-    salvaPersonaggioCloud(p);
-    aggiornaInterfaccia();
-};
-
-window.masterRiduciFollia = function() {
-    const targetSelect = document.getElementById('master-follia-target');
-    const quantitaInput = document.getElementById('master-follia-quantita');
-    if (!targetSelect || !quantitaInput) return;
-    const targetId = Number(targetSelect.value);
-    if (!targetId) {
-        alert('Seleziona un personaggio da cui ridurre la follia.');
-        return;
-    }
-    const quantita = parseInt(quantitaInput.value, 10);
-    if (isNaN(quantita) || quantita <= 0) {
-        alert('Inserisci un numero valido di punti da ridurre.');
-        return;
-    }
-    const p = party.find(personaggio => Number(personaggio.id) === targetId);
-    if (!p) {
-        alert('Personaggio non trovato.');
-        return;
-    }
-    window.riduciFolliaDiretta(party.indexOf(p), quantita);
-};
-
-function rollDice(count, faces) {
-    let total = 0;
-    for (let i = 0; i < count; i++) {
-        total += Math.floor(Math.random() * faces) + 1;
-    }
-    return total;
-}
-
-function applyPerkEffects(p) {
-    if (!p) return;
-    p.perkFlags = p.perkFlags || {};
-    // Guerriero: PF fortuna max 20
-    if (hasPerk(p, 'Guerriero')) {
-        p.puntiFortunaMax = 20;
-        p.perkFlags.guerriero = true;
-    } else {
-        // default base
-        p.puntiFortunaMax = p.puntiFortunaMax || 15;
-    }
-    // Se il personaggio è al max, mantieni pieno
-    if (!p.inSpedizione) p.puntiFortuna = Math.min(p.puntiFortuna, p.puntiFortunaMax);
-}
-
-function generaHtmlStamina(p, idx) {
-    const user = getCurrentUser();
-    const canControl = user && (user.role === 'master' || p.user_id === user.id);
-    
-    let tacche = "";
-    for(let i=0; i<p.staminaMax; i++) {
-        const color = i < p.staminaAttuale ? "#3498db" : "#222";
-        tacche += `<div style="flex:1; height:8px; background:${color}; border:1px solid #444; margin:1px;"></div>`;
-    }
-    return `
-        <div style="margin-top:5px;">
-            <div style="display:flex; justify-content:space-between; font-size:0.6em;">
-                <span>STAMINA</span>
-                ${p.follia !== undefined ? `<span style="color:#aaa;">Follia: ${p.follia}</span>` : ''}
-                ${canControl ? `<button onclick="riduciStaminaManual(${idx})" style="padding:0 4px; font-size:10px; background:none; color:red; border:1px solid red; cursor:pointer;">-1</button>` : ''}
-            </div>
-            <div style="display:flex;">${tacche}</div>
-            ${p.follia > 0 ? `<div style="font-size:0.7em; color:#e74c3c; margin-top:2px;"><i>${p.folliaSintomi || ""}</i></div>` : ""}
-        </div>
-    `;
-}
-
-function riduciStaminaManual(idx) {
-    const p = party[idx];
-    if (p && p.staminaAttuale > 0) {
-        p.consumaStamina(1);
-        if (typeof salvaPersonaggio === 'function') salvaPersonaggio(p);
-        aggiornaInterfaccia();
-    }
-}
-
-window.riduciStaminaManual = riduciStaminaManual;
-window.registraColpo = registraColpo;
-// Espone le funzioni chiamate dai pulsanti inline in index.html
-window.passaTempoGlobale = passaTempoGlobale;
-window.chiudiScheda = chiudiScheda;
-
-window.getPerkBaseName = getPerkBaseName;
-window.findPerkData = findPerkData;
-
-window.mandaInGioco = async function(nome) {
-    const user = getCurrentUser();
-    if (!user) return alert('Devi essere loggato.');
-
-    // Carica i dati locali del personaggio
-    let pData = window.caricaDatiDaLocalStorage ? window.caricaDatiDaLocalStorage(nome) : null;
-    if (!pData) {
-        alert(`Dati locali per "${nome}" non trovati.`);
-        return;
-    }
-
-    // Imposta il nome e altri campi obbligatori
-    pData.nome = nome;
-    pData.classe = pData.classe || 'Sopravvissuto';
-
-    let campoBaseId = pData.campoBaseId;
-    if (!campoBaseId) {
-        const campoScelto = await window.chiediCampoBase();
-        if (!campoScelto) return;
-        campoBaseId = campoScelto.id;
-    }
-
-    try {
-        // Se ha un ID, usiamo PUT invece di POST per evitare il limite dei personaggi attivi
-        if (pData.id) {
-            const response = await fetch(apiUrl(`/api/personaggi/${pData.id}`), {
-                method: 'PUT',
-                headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-                body: JSON.stringify({
-                    data: JSON.stringify(pData),
-                    status: 'vivo',
-                    campoBaseId
-                })
-            });
-            if (response.ok) {
-                alert(`✅ Personaggio "${nome}" riattivato con successo!`);
-                renderCharacterList();
-                aggiornaInterfaccia();
-                return;
-            }
-            // Se PUT fallisce (es. 404), procediamo con POST
-            // Leggiamo il corpo della risposta per debug
-            const text = await response.text();
-            console.warn('PUT fallita, risposta:', text);
-        }
-
-         // POST per creare il personaggio
-        const response = await fetch(apiUrl('/api/characters'), {
-            method: 'POST',
-            headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({
-                nome: nome,
-                classe: pData.classe,
-                data: JSON.stringify(pData),
-                updated_at: new Date().toISOString(),
-                campoBaseId
-            })
-        });
-
-        // Leggiamo il corpo come testo prima di provare a fare JSON.parse
-        const text = await response.text();
-        console.log('Risposta POST /api/characters:', text);
-
-        // Verifichiamo se è JSON valido
-        let data;
-        try {
-            data = JSON.parse(text);
-        } catch (e) {
-            // Se non è JSON, mostriamo il contenuto e usciamo
-            alert(`❌ Errore dal server: la risposta non è JSON.\nContenuto: ${text.substring(0, 200)}...`);
-            return;
-        }
-
-        if (response.status === 403) {
-            alert(`❌ ${data.error || 'Hai già 2 personaggi attivi. Eliminane uno prima di crearne un altro.'}`);
-            return;
-        }
-
-        if (!response.ok) {
-            throw new Error(data.error || 'Errore sconosciuto durante la creazione');
-        }
-
-        // Aggiorna i dati locali con l'ID e la data dal server
-        if (data.character) {
-            pData.id = data.character.id;
-            pData.updated_at = data.character.updated_at;
-            localStorage.setItem(`personaggio_${encodeURIComponent(nome)}`, JSON.stringify(pData));
-        }
-
-        alert(`✅ Personaggio "${nome}" mandato in gioco con successo!`);
-        renderCharacterList();
-        if (typeof caricaPartyMaster === 'function' && user.role === 'master') {
-            await caricaPartyMaster();
-        } else {
-            const partyMember = party.find(p => p.nome === nome);
-            if (!partyMember) {
-                const p = Object.assign(new Personaggio(pData.nome, pData.giornoInizio || 0), pData);
-                p.id = data.character.id;
-                p.user_id = user.id;
-                party.push(p);
-            }
-        }
-        aggiornaInterfaccia();
-
-    } catch (err) {
-        console.error('Errore mandaInGioco:', err);
-        alert(`⚠️ Errore: ${err.message}`);
-    }
-};
-
-window.apriLogMagazzino = async function() {
-    const res = await fetch(apiUrl('/api/magazzino/log'), { headers: buildAuthHeaders() });
-    const data = await res.json();
-    let html = '<div style="display:grid; gap:6px; text-align:left;">';
-    (data.log || []).forEach(r => {
-        html += data.redacted
-            ? `<div style="background:#111; padding:6px; border:1px solid #333;">🔒 ${r.azione} ${r.chiave} (${r.quantita}) — Giorno ${r.giorno}, tra le ${r.finestra_oraria}</div>`
-            : `<div style="background:#111; padding:6px; border:1px solid #333;"><strong>${r.personaggio_nome || '???'}</strong> — ${r.azione} ${r.chiave} (${r.quantita}) — ${new Date(r.timestamp).toLocaleString()}</div>`;
-    });
-    html += '</div>';
-    document.getElementById('risorse-titolo').innerText = 'LOG MAGAZZINO';
-    document.getElementById('risorse-content').innerHTML = html || '<p>Nessun movimento registrato.</p>';
-    document.getElementById('modal-risorse').style.display = 'block';
-};
-
-function getStatBonusFromPerk(perk) {
-    const nome = getPerkBaseName(perkObjectName(perk));
-    const bonus = {};
-    const addBonus = (stat, valore) => {
-        if (!stat || !Number.isFinite(valore) || valore === 0) return;
-        bonus[stat] = (bonus[stat] || 0) + valore;
-    };
-
-    switch (nome) {
-        case 'Palestrato':
-            addBonus('Forza', 1);
-            addBonus('Costituzione', 1);
-            break;
-        case 'Grande taglia':
-            addBonus('Forza', 2);
-            addBonus('Costituzione', 1);
-            break;
-        case 'Piccola taglia':
-            addBonus('Destrezza', 2);
-            addBonus('Forza', -1);
-            break;
-        case 'Bel viso':
-            addBonus('Carisma', 1);
-            break;
-        case 'Genitore modello':
-            addBonus('Carisma', 1);
-            break;
-        case 'Anziana_Bilanciata':
-            addBonus('Saggezza', 1);
-            addBonus('Carisma', 1);
-            break;
-        case 'Anziana_Carisma':
-            addBonus('Carisma', 2);
-            break;
-        case 'Anziana_Saggezza':
-            addBonus('Saggezza', 2);
-            break;
-        case 'Scienziato Pazzo':
-            addBonus('Intelligenza', 2);
-            break;
-        default:
-            break;
-    }
-
-    return bonus;
-}
-
-function calcolaRimborsoPerkStat(p, perk) {
-    if (!p || !perk) return 0;
-    const bonus = getStatBonusFromPerk(perk);
-    let rimborso = 0;
-    Object.entries(bonus).forEach(([stat, delta]) => {
-        if (delta <= 0) return;
-        const statKey = stat.toLowerCase();
-        const valoreAttuale = Number(p[statKey]);
-        if (Number.isFinite(valoreAttuale) && valoreAttuale > 12) {
-            rimborso += delta;
-        }
-    });
-    return rimborso;
-}
-
-function calcolaCostoNettoPerk(p, perk, { rimozione = false } = {}) {
-    if (!p || !perk) return 0;
-    const costoBase = Number(perk.costo || 0);
-    const refund = calcolaRimborsoPerkStat(p, perk);
-    const eff = costoBase < 0
-        ? Math.max(0, Math.abs(costoBase) - refund)
-        : Math.max(0, costoBase - refund);
-    const delta = costoBase < 0 ? eff : -eff;
-    return rimozione ? -delta : delta;
-}
-
-function togglePerk(nomePerk, forceRemove = false) {
-    const p = window.tempP;
-    if (!p) return;
-    const perkDati = findPerkData(nomePerk);
-    if (!perkDati) return;
-
-    const selectedCount = getPerkCount(p, perkDati.nome);
-    const isSelected = selectedCount > 0;
-    const statRefund = calcolaRimborsoPerkStat(p, perkDati);
-    const effectiveCost = Math.max(0, Number(perkDati.costo || 0) - statRefund);
-    const canAfford = perkDati.costo <= 0 || p.puntiCreazione >= effectiveCost;
-    const isRepeatable = Boolean(perkDati.repeats);
-    const maxRepeats = Number(perkDati.maxRepeats || 0);
-    const isAtMaxRepeats = isRepeatable && maxRepeats > 0 && selectedCount >= maxRepeats && !forceRemove;
-    const shouldRemove = forceRemove || (!isRepeatable && isSelected);
-    let perkRimosso = null;
-
-    if (isAtMaxRepeats) {
-        alert(`Hai già raggiunto il massimo di ${maxRepeats} volte per ${perkDati.nome}.`);
-        return;
-    }
-
-    // ==========================================
-    // 1. GESTIONE RIMOZIONE PERK
-    // ==========================================
-    if (shouldRemove && isSelected) {
-        const index = p.perks.findIndex(pp => perkNamesMatch(getPerkBaseName(perkObjectName(pp)), getPerkBaseName(perkDati.nome)));
-        if (index >= 0) {
-            perkRimosso = p.perks[index];
-            rimuoviEffettiCollateraliPerk(p, perkRimosso);
-            p.perks.splice(index, 1);
-        }
-
-        // Rimborso Punti: preserva il netto effettivamente pagato in creazione
-        const costoNettoRimozione = calcolaCostoNettoPerk(p, perkRimosso, { rimozione: true });
-        p.puntiCreazione += costoNettoRimozione;
-
-        // Rimozione a cascata dei perk dipendenti
-        let cambiatoQualcosa = true;
-        let rimossiAggiuntivi = false;
-        while (cambiatoQualcosa) {
-            cambiatoQualcosa = false;
-            const nomiAttuali = p.perks.map(pp => getPerkBaseName(perkObjectName(pp)));
-            p.perks = p.perks.filter(pp => {
-                const nomePulito = getPerkBaseName(perkObjectName(pp));
-                if (pp.requires && !nomiAttuali.some(nome => perkNamesMatch(nome, getPerkBaseName(pp.requires)))) {
-                    p.puntiCreazione += (pp.costo || 0);
-                    cambiatoQualcosa = true;
-                    rimossiAggiuntivi = true;
-                    return false;
-                }
-                if (nomePulito === 'Arti marziali') {
-                    const hasMani = nomiAttuali.some(n => n.startsWith('Mani nude'));
-                    if (!hasMani) {
-                        p.puntiCreazione += (pp.costo || 0);
-                        cambiatoQualcosa = true;
-                        rimossiAggiuntivi = true;
-                        return false;
-                    }
-                }
-                return true;
-            });
-        }
-
-        if (rimossiAggiuntivi) alert('Alcuni perk dipendenti sono stati rimossi perché mancava il prerequisito.');
-
-        window.sincronizzaLivelliDaPerk(p);
-        if (p.puntiCreazione < 0) alert('Togliendo questo perk perdi anche i punti rimborsati per i livelli che ti dava, e li avevi già spesi. Libera punti prima di salvare.');
-        renderSetupStats();
-        renderSetupPerks();
-        return;// INTERROMPE LA FUNZIONE QUI, evitando di sottrarre punti a fine script
-    }
-
-    // ==========================================
-    // 2. GESTIONE AGGIUNTA PERK
-    // ==========================================
-    if (perkDati.requires && !window.soddisfaRequisitoPerk(p, perkDati.requires)) {
-        alert(`Devi scegliere prima ${[].concat(perkDati.requires).join(', ')} per poter prendere ${perkDati.nome}.`);
-        return;
-    }
-    const mLiv = /^Medicina Livello (\d)$/.exec(perkDati.nome);
-    if (mLiv && parseInt(mLiv[1], 10) <= (window.calcolaLivelliConcessi(p).Medicina || 0)) {
-        alert(`Il livello ${mLiv[1]} di Medicina ti è già concesso da un perk.`);
-        return;
-    }
-    if (perkDati.nome === 'Arti marziali') {
-        const hasManiNude = p.perks.some(pp => getPerkBaseName(perkObjectName(pp)).startsWith('Mani nude'));
-        if (!hasManiNude) {
-            alert('Devi selezionare almeno Mani nude 1 prima di poter acquistare Arti marziali.');
-            return;
-        }
-    }
-    if (!canAfford) {
-        alert('Punti insufficienti!');
-        return;
-    }
-
-    if (nomePerk === 'Anziana') {
-        const scelta = prompt("Sei un'Anziana! Scegli il tuo bonus di esperienza:\n1. +1 Saggezza e +1 Carisma\n2. +2 a Saggezza\n3. +2 a Carisma", "1");
-        let nomeSpecifico = 'Anziana_Bilanciata';
-        if (scelta === '2') nomeSpecifico = 'Anziana_Saggezza';
-        if (scelta === '3') nomeSpecifico = 'Anziana_Carisma';
-        p.perks.push({...perkDati, nome: nomeSpecifico});
-    } else if (nomePerk === 'Lingue') {
-        const lingueDisponibili = ['Yazyk', 'Engenity', 'Chrimil', 'Ridulphi', 'Antali', 'Puleun', 'Eklesti', 'Meer'];
-        const giaConosciute = p.lingue || ['Verbum'];
-        const disponibiliRestanti = lingueDisponibili.filter(l => !giaConosciute.includes(l));
-        if (disponibiliRestanti.length === 0) { alert('Conosci già tutte le lingue disponibili!'); return; }
-        const scelta = prompt(`Perk "Lingue": scegli una nuova lingua da imparare:\n${disponibiliRestanti.join(", ")}`, disponibiliRestanti[0]);
-        const trovata = disponibiliRestanti.find(l => l.toLowerCase() === (scelta || '').toLowerCase());
-        if (!trovata) { alert('Lingua non valida o annullata.'); return; }
-        p.lingue = [...giaConosciute, trovata];
-        p.perks.push({...perkDati, nome: `Lingue (${trovata})`});
-    } else if (nomePerk === 'Razzista') {
-        const razze = ['Apide', 'Arakokra (Uccelloide rapace)', 'Aracnide', 'Bovinide', 'Canide (Umano cane/lupo)', 'Caprinide (Pecora umanoide)','Chumara (Ghepardo umanoide)', 'Cobolto','Corvoide', 'Dawisu (Pavone umanoide)','Ekiwojo (Farfalla Umanoide)', 'Elfo','Fatato','Gnomo', 'Goblin','Goliath', 'Grong (Rana umanoide)','Halfling', 'Howling','Huan-lei (Tassoide)', 'Ineac (Umano Iena)', 'Kitsune (Volpe umanoide)', 'Mezzelfo', 'Mezzorco', 'Nano', 'Omukozi (Formica umanoide','Oni','Orco', 'Orsoide', 'Sangliere (Cinghiale umanoide)','Scalykin (Lucetola umanoide)', 'Sirena (umano pesce)','Slon (Elefante umanoide)','Tabaxi (Gatto umanoide)', 'Tiefling','Topoide', 'Umano', 'Usagi (coniglio umanoide)', 'Vespide', 'Yuanthi (Umano serpente)'];
-        const giaScelte = p.perks.filter(pp => getPerkBaseName(perkObjectName(pp)) === 'Razzista').map(pp => {
-            const m = /\(([^)]+)\)$/.exec(perkObjectName(pp)); return m ? m[1] : null;
-        }).filter(Boolean);
-        const disponibili = razze.filter(r => !giaScelte.includes(r));
-        if (disponibili.length === 0) { alert('Hai già preso Razzista verso tutte le razze disponibili!'); return; }
-        const scelta = prompt(`Perk "Razzista": verso quale razza ottieni svantaggio Carisma?\n${disponibili.join(", ")}`, disponibili[0]);
-        const trovata = disponibili.find(r => r.toLowerCase() === (scelta || '').toLowerCase());
-        if (!trovata) { alert('Razza non valida o annullata.'); return; }
-        p.perks.push({ ...perkDati, nome: `Razzista (${trovata})` });
-    } else if (nomePerk === 'Misogino/Androfobico') {
-        const giaSelezionato = p.perks.some(pp => getPerkBaseName(perkObjectName(pp)) === 'Misogino/Androfobico');
-        if (giaSelezionato) { alert('Hai già preso Misogino/Androfobico.'); return; }
-        const scelta = prompt(`Perk "Misogino/Androfobico": ottieni svantaggio Carisma verso quale sesso?\nUomo, Donna`, "Uomo");
-        const trovata = ['Uomo', 'Donna'].find(o => o.toLowerCase() === (scelta || '').toLowerCase());
-        if (!trovata) { alert('Scelta non valida o annullata.'); return; }
-        p.perks.push({ ...perkDati, nome: `Misogino/Androfobico (${trovata})` });
-    } else if (nomePerk === 'Obeso') {
-        p.perks.push({...perkDati});
-        p.pesoCorporeo = p.pesoCorporeo || {usiCuscinetto: null, benNutritoOreAccumulate: 0};
-        p.pesoCorporeo.usiCuscinetto = 40;
-    } else if (nomePerk === 'Sovrappeso') {
-        p.perks.push({...perkDati});
-        p.pesoCorporeo = p.pesoCorporeo || {usiCuscinetto: null, benNutritoOreAccumulate: 0};
-        p.pesoCorporeo.usiCuscinetto = 20;
-    } else if (nomePerk === 'Autoctono') {
-        p.perks.push({...perkDati});
-        p.lingue = p.lingue || ['Verbum'];
-        if (!p.lingue.includes('Eklesti')) p.lingue.push('Eklesti');
-    } else if (nomePerk === 'Artista') {
-        const scelta = prompt(`Perk "Artista": scegli specializzazione:\n1. Musicista (Orecchio fino)\n2. Scrittore (comp. Manodopera)\n3. Danzatore (+2 Acrobazia)\n4. Narratore (studio accelerato 25%)\n5. Pittore (narrativo)`, "1");
-        const mappaSpec = {'1': 'Musicista', '2': 'Scultore', '3': 'Danzatore', '4': 'Narratore', '5': 'Pittore'};
-        const spec = mappaSpec[scelta] || 'Musicista';
-        const nuovoPerk = {...perkDati, nome: 'Artista', specializzazione: spec};
-        if (spec === 'Musicista') {
-            const orecchioDati = findPerkData('Orecchio Fino') || { nome: 'Orecchio Fino', desc: '', costo: 0 };
-            p.perks.push({...orecchioDati, costo: 0});
-        } else if (spec === 'Scultore') {
-            nuovoPerk.skills = ['Manodopera'];
-        }
-        p.perks.push(nuovoPerk);
-    } else if (nomePerk === 'Enciclopedia') {
-        const skillsEnciclopedia = ['Natura', 'Religione', 'Storia', 'Cucina', 'Artificeria', 'Medicina', 'Arcano'];
-        const giaScelte = p.perks.filter(pp => getPerkBaseName(perkObjectName(pp)) === 'Enciclopedia').map(pp => (pp.skills && pp.skills[0]) || null).filter(Boolean);
-        const disponibili = skillsEnciclopedia.filter(s => !giaScelte.includes(s));
-        if (disponibili.length === 0) { alert('Hai già preso Enciclopedia su tutte le competenze disponibili!'); return; }
-        const scelta = prompt(`Perk "Enciclopedia": scegli una competenza:\n${disponibili.join(", ")}`, disponibili[0]);
-        const trovata = disponibili.find(s => s.toLowerCase() === (scelta || '').toLowerCase());
-        if (!trovata) { alert('Competenza non valida o annullata.'); return; }
-        p.perks.push({ ...perkDati, nome: `Enciclopedia (${trovata})`, skills: [trovata] });
-    } else if (nomePerk === 'Ignorante') {
-        const skillsIgnorante = ['Arcano', 'Artificeria', 'Medicina', 'Natura', 'Storia', 'Religione', 'Cucina', 'Sopravvivenza'];
-        const giaScelte = p.perks.filter(pp => getPerkBaseName(perkObjectName(pp)) === 'Ignorante').map(pp => (pp.disadvantage && pp.disadvantage[0]) || null).filter(Boolean);
-        const disponibili = skillsIgnorante.filter(s => !giaScelte.includes(s));
-        if (disponibili.length === 0) { alert('Hai già preso Ignorante su tutte le competenze disponibili!'); return; }
-        const scelta = prompt(`Perk "Ignorante": scegli una competenza in cui ottenere svantaggio:\n${disponibili.join(", ")}`, disponibili[0]);
-        const trovata = disponibili.find(s => s.toLowerCase() === (scelta || '').toLowerCase());
-        if (!trovata) { alert('Competenza non valida o annullata.'); return; }
-        p.perks.push({ ...perkDati, nome: `Ignorante (${trovata})`, disadvantage: [trovata] });
-    } else if (nomePerk === 'Alchemico' || nomePerk === 'Scienziato Pazzo') {
-        if (!window.tempP.puoOttenereMaestria('Natura')) { alert('Hai già raggiunto il massimo di 3 Maestrie.'); return; }
-        p.perks.push({...perkDati});
-        if (nomePerk === 'Scienziato Pazzo') {
-            p.artificeria = p.artificeria || { generale: { livello: 0, pag: 0 }, specializzazioni: { Balistica: { livello: 0, ps: 0 }, Meccanica: { livello: 0, ps: 0 }, Elettronica: { livello: 0, ps: 0 } } };
-            if (p.artificeria.generale.livello < 2) p.artificeria.generale.livello = 2;
-        }
-        if (!p.masteries.map(m => m.toLowerCase()).includes('natura')) p.masteries.push('Natura');
-    } else if (nomePerk === 'Bimbi') {
-        if (!window.tempP.puoOttenereMaestria('Cucina')) { alert('Hai già raggiunto il massimo di 3 Maestrie.'); return; }
-        p.perks.push({...perkDati});
-        if (!p.masteries.map(m => m.toLowerCase()).includes('cucina')) p.masteries.push('Cucina');
-    } else if (nomePerk === 'Soldato') {
-        p.perks.push({...perkDati});
-        const categorieArmi = ['Archi', 'Balestre', "Armi con l'asta", 'Lame leggere', 'Armi da fuoco', 'Rampini e fruste', 'Mazze e armi contundenti'];
-        const elenco = categorieArmi.map((c, i) => `${i + 1}) ${c}`).join('\n');
-        let sceltaStr = prompt(`Perk "Soldato": scegli DUE armi (es. "1,3") in cui ottenere competenza livello 1:\n${elenco}`, '1,2');
-        let indici = [...new Set((sceltaStr || '').split(',').map(s => parseInt(s.trim()) - 1).filter(i => !isNaN(i) && i >= 0 && i < categorieArmi.length))].slice(0, 2);
-        if (indici.length === 0) indici = [0, 1];
-        p.armiLivello = p.armiLivello || {};
-        p.soldatoArmiScelte = indici.map(i => categorieArmi[i]);
-        let rimborsoTotale = 0;
-        p.soldatoArmiScelte.forEach(cat => {
-            const livelloAttuale = p.armiLivello[cat] || 0;
-            if (livelloAttuale >= 1) {
-                const costi = window.ARMI_COSTI && window.ARMI_COSTI[cat];
-                rimborsoTotale += costi ? (costi[1] || 0) : 0;
-            }
-            p.armiLivello[cat] = Math.max(1, livelloAttuale);
-        });
-        if (rimborsoTotale > 0) p.puntiCreazione = (p.puntiCreazione || 0) + rimborsoTotale;
-        if (typeof window.mostraNotificaInAlto === 'function') {
-            window.mostraNotificaInAlto(`Soldato: competenza Livello 1 registrata in ${p.soldatoArmiScelte.join(' e ')}.${rimborsoTotale > 0 ? ` Rimborsati ${rimborsoTotale} punti già spesi.` : ''}`, 'successo');
-        }
-    } else if (nomePerk === 'Produrre veleni') {
-        const veleni = ['Emotossine', 'Neurotossine', 'Neurotossine Ottiche', 'Allucinogeni', 'Miotossine', 'Blocco Respirazione', 'Gestrotossine'];
-        const elencoVeleni = veleni.map((v, i) => `${i + 1}) ${v}`).join('\n');
-        const sceltaVel = parseInt(prompt(`Perk "Produrre veleni": scegli il tuo tipo di veleno:\n${elencoVeleni}`, '1'));
-        const tipoVeleno = veleni[sceltaVel - 1] || veleni[0];
-        p.perks.push({ ...perkDati, nome: 'Produrre veleni', tipoVeleno });
-        if (typeof window.mostraNotificaInAlto === 'function') window.mostraNotificaInAlto(`${p.nome} produce veleno di tipo: ${tipoVeleno}.`, 'successo');
-    } else if (nomePerk === 'Sensibilità alle temperature' || nomePerk === 'Termoregolazione') {
-        const sceltaTemp = prompt(`Perk "${nomePerk}": scegli la tua ${nomePerk === 'Termoregolazione' ? 'resistenza' : 'debolezza'}:\n1) Fuoco\n2) Gelo`, '1');
-        const tipoTemp = sceltaTemp === '2' ? 'Gelo' : 'Fuoco';
-        p.perks.push({ ...perkDati, nome: `${nomePerk} (${tipoTemp})`, tipoTemperatura: tipoTemp });
-    } else if (nomePerk === 'Armato') {
-    const categorie = ['Archi','Balestre',"Armi con l'asta",'Lame leggere','Armi da fuoco','Rampini e fruste','Mazze e armi contundenti'];
-    const elenco = categorie.map((c, i) => `${i + 1}) ${c}`).join('\n');
-    const idx = parseInt(prompt(`Perk "Armato": scegli l'arma iniziale:\n${elenco}`, '1'), 10) - 1;
-    if (isNaN(idx) || idx < 0 || idx >= categorie.length) { alert('Scelta non valida o annullata.'); return; }
-    p.perks.push({ ...perkDati, armaScelta: categorie[idx] });
-    } else {
-        p.perks.push({...perkDati});
-    }
-
-    // Viene eseguito SOLO in caso di aggiunta Perk avvenuta con successo
-    const costoNettoAggiunta = calcolaCostoNettoPerk(p, perkDati);
-    p.puntiCreazione += costoNettoAggiunta;
-    window.sincronizzaLivelliDaPerk(p);
-    renderSetupStats();
-    renderSetupPerks();
-}
-
-function renderInventarioHtml(p) {
-    if (typeof p.initInventarioBase === 'function') p.initInventarioBase();
-    const inv = p.inventario || {};
-    const munizioniStr = (typeof inv.munizioni === 'object' && inv.munizioni)
-        ? Object.entries(inv.munizioni).map(([k, v]) => `${k}: ${v}`).join(' • ') || 'Nessuna'
-        : `${inv.munizioni || 0}`;
-    return `
-    <div style="margin-top:14px; background:#111; padding:12px; border:1px solid #333; border-radius:6px; text-align:left;">
-        <div style="font-weight:bold; color:#f1c40f; margin-bottom:8px;">🎒 INVENTARIO (Peso ${p.pesoAttuale}/${p.capacitaMax})</div>
-        <div style="font-size:0.85rem; color:#eee; display:grid; gap:4px;">
-            <div>🍞 Cibo: ${(inv.cibo || 0).toFixed ? inv.cibo.toFixed(1) : inv.cibo}</div>
-            <div>💧 Acqua: ${(inv.acqua || 0).toFixed ? inv.acqua.toFixed(1) : inv.acqua}</div>
-            <div>⚙️ Ingranaggi: ${inv.ingranaggi || 0}</div>
-            <div>⚗️ Alchemici: ${inv.alchemici || 0}</div>
-            <div>🩺 Medici: base ${inv.medBase || 0} • avanzati ${inv.medAvanzati || 0} • critici ${inv.medCritici || 0}</div>
-            <div>🔫 Munizioni: ${munizioniStr}</div>
-        </div>
-        <div style="margin-top:8px; font-size:0.85rem; color:#eee;">
-            <strong>Armi:</strong> ${inv.armi && inv.armi.length ? inv.armi.join(' • ') : 'Nessuna'}
-        </div>
-        <div style="margin-top:6px; font-size:0.85rem; color:#eee;">
-            <strong>Zaino equipaggiato:</strong> ${p.zainoEquipaggiato ? p.zainoEquipaggiato.nome : 'Nessuno'}
-            ${inv.zaini && inv.zaini.length ? `<br><strong>Altri zaini portati:</strong> ${inv.zaini.map(z => z.nome).join(' • ')}` : ''}
-        </div>
-
-        <div style="margin-top:6px; font-size:0.85rem; color:#eee;">
-            <strong>Pergamene possedute:</strong>
-            ${(inv.pergameneVuote || 0) > 0 ? `<br>📜 Vuote: ${inv.pergameneVuote}` : ''}
-            ${inv.pergameneMagiche && inv.pergameneMagiche.length ? `<br>✨ Magiche: ${inv.pergameneMagiche.map(pm => pm.nome).join(' • ')}` : ''}
-            ${!(inv.pergameneVuote > 0) && !(inv.pergameneMagiche && inv.pergameneMagiche.length) ? 'Nessuna' : ''}
-        </div>
-        
-                   <div style="margin-top:6px; font-size:0.85rem; color:#eee;">
-            <strong>Consumabili:</strong>
-            ${inv.consumabili && inv.consumabili.length ? `
-                <div style="display:grid; gap:4px; margin-top:4px;">
-                    ${inv.consumabili.map((c, ci) => `
-                        <div style="display:flex; justify-content:space-between; align-items:center; background:#111; padding:4px 8px; border:1px solid #333;">
-                            <span>${c.nome || c}</span>
-                            <button class="btn-hero" style="padding:3px 8px; font-size:0.7rem;" onclick="window.consumaConsumabilePersonaggio(${party.indexOf(p)}, ${ci})">Consuma</button>
-                        </div>
-                    `).join('')}
-                </div>
-            ` : 'Nessuno'}
-        </div>
-        <div style="margin-top:6px; font-size:0.85rem; color:#eee;">
-            <strong>Composti Alchemici:</strong>
-            ${inv.composti && inv.composti.length ? `
-                <div style="display:grid; gap:4px; margin-top:4px;">
-                    ${inv.composti.map((c, ci) => {
-                        const colore = c.qualita === 'tossico' ? '#e74c3c' : c.qualita === 'instabile' ? '#f39c12' : '#2ecc71';
-                        return `
-                        <div style="display:flex; justify-content:space-between; align-items:center; background:#111; padding:4px 8px; border:1px solid #333;">
-                            <span>${c.nome} <span style="color:${colore}; font-size:0.75rem;">(${c.qualita})</span></span>
-                            <button class="btn-hero" style="padding:3px 8px; font-size:0.7rem;" onclick="window.consumaCompostoPersonaggio(${party.indexOf(p)}, ${ci})">Consuma</button>
-                        </div>`;
-                    }).join('')}
-                </div>
-            ` : 'Nessuno'}
-        </div>
-                <div style="margin-top:6px; font-size:0.85rem; color:#eee;">
-            <strong>Oggetti Magici:</strong>
-            ${(inv.oggettiMagiciPersonali && inv.oggettiMagiciPersonali.length) ? `
-                <div style="display:grid; gap:4px; margin-top:4px;">
-                    ${inv.oggettiMagiciPersonali.map(istanza => {
-                        const def = window.getOggettoMagicoDef ? window.getOggettoMagicoDef(istanza.defId) : null;
-                        if (!def) return '';
-                        return `
-                        <div style="display:flex; justify-content:space-between; align-items:center; background:#111; padding:4px 8px; border:1px solid #333;">
-                            <span>${def.nome} <small style="color:#aaa;">(${istanza.cariche}/${istanza.caricheMax} cariche)</small></span>
-                            <div style="display:flex; gap:4px;">
-                                <button class="btn-hero" style="padding:3px 8px; font-size:0.7rem;" onclick="window.usaOggettoMagicoDaInventario(${party.indexOf(p)}, '${istanza.uid}')">Usa</button>
-                                <button class="btn-hero" style="padding:3px 8px; font-size:0.7rem;" onclick="window.depositaOggettoMagicoInMagazzino(${party.indexOf(p)}, '${istanza.uid}')">Deposita</button>
-                            </div>
-                        </div>`;
-                    }).join('')}
-                </div>
-            ` : ' Nessuno'}
-        </div>
-        <div style="margin-top:6px; font-size:0.85rem; color:#eee;">
-            <strong>Documenti posseduti:</strong> ${(p.documenti && p.documenti.length) || 0}
-        </div>
-    </div>`;
-}
-window.renderInventarioHtml = renderInventarioHtml;
-
-function apriScheda(idx) {
-    const p = party[idx];
-    if (!p.user_id) {
-        const user = getCurrentUser();
-        if (user) p.user_id = user.id;
-    }
-    const modal = document.getElementById('modal-scheda');
-    const modalContent = modal.querySelector('.modal-content');
-    
-    modalContent.classList.add('scheda-dettagliata');
-
-    // 1. Generazione 6 Quadratini Stats
-    let statsHtml = `<div class="stats-grid-scheda">`;
-    ["Forza", "Destrezza", "Costituzione", "Intelligenza", "Saggezza", "Carisma"].forEach(s => {
-        const d = p.getStatDettagliata(s);
-        const statusClass = d.mod >= 0 ? 'pos' : 'neg';
-        
-        statsHtml += `
-            <div class="stat-card-mini">
-                <div class="label">${d.nome}</div>
-                <div class="mod-grande ${statusClass}">${d.mod >= 0 ? '+' : ''}${d.mod}</div>
-                <div class="spiegazione-mod">
-                    Base ${d.modBase >= 0 ? '+' : ''}${d.modBase}${d.info.length > 0 ? '<br>' + d.info.join('<br>') : ''}
-                </div>
-            </div>`;
-    });
-    statsHtml += `</div>`;
-
-    const lingueHtml = `
-        <div style="margin-top:14px; background:#111; padding:12px; border:1px solid #333; border-radius:6px; text-align:left;">
-            <div style="font-weight:bold; color:#f1c40f; margin-bottom:6px;">LINGUE CONOSCIUTE</div>
-            <div style="color:#eee; font-size:0.9rem;">${(p.lingue || ['Verdum']).join(' • ')}</div>
-        </div>`;
-
-    statsHtml += lingueHtml;
-    const statiPerTS = ["Forza", "Destrezza", "Costituzione", "Intelligenza", "Saggezza", "Carisma"];
-    statsHtml += `
-    <div style="margin-top:14px; background:#111; padding:12px; border:1px solid #333; border-radius:6px; text-align:left;">
-        <div style="font-weight:bold; color:#f1c40f; margin-bottom:6px;">TIRI SALVEZZA</div>
-        <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:6px; font-size:0.85rem;">
-            ${statiPerTS.map(s => {
-        const mod = p.getSaveModifier(s);
-        const comp = p.hasSaveCompetenza(s);
-        return `<div style="color:${comp ? '#2ecc71' : '#ccc'};">${s.slice(0,3).toUpperCase()}: ${mod >= 0 ? '+' : ''}${mod}${comp ? ' ★' : ''}</div>`;
-    }).join('')}
-        </div>
-    </div>`;
-
-    // 2. Generazione Colonna Effetti Attivi
-    let effettiHtml = `
-        <div class="timer-column" style="text-align:left; font-size:0.85rem; background:#111; padding:12px; border-left:2px solid #ff0000;">
-            <h4 style="color:#ff0000; margin-top:0; border-bottom:1px solid #333; padding-bottom:5px;">EFFETTI ATTIVI</h4>`;
-    
-    const displayTimer = (icon, label, time, color) => {
-        if (time > 0) effettiHtml += `<p style="margin:8px 0; color:${color};">${icon} <b>${label}</b><br><small style="color:#888;">Residuo: ${time.toFixed(1)}h</small></p>`;
-    };
-
-    displayTimer("🍖", "Ben Nutrito", p.timers.buffFame, "#2ecc71");
-    displayTimer("💧", "Ben Idratato", p.timers.buffSete, "#2ecc71");
-    displayTimer("🧠", "Ben Riposato", p.timers.buffSonno, "#2ecc71");
-    displayTimer("🍞", "Appena Mangiato", p.timers.fameSoddisfatta, "#f1c40f");
-    displayTimer("🥤", "Appena Idratato", p.timers.seteSoddisfatta, "#f1c40f");
-    displayTimer("🛌", "Appena Svegliato", p.timers.sonnoSoddisfatto, "#f1c40f");
-    if (p.diabeteTipoI) {
-        effettiHtml += `<p style="margin:8px 0; color:${p.diabeteIpoglicemiaAttiva || p.diabeteIperglicemiaAttiva ? '#e74c3c' : '#888'};">🩸 <b>Diabete Tipo I</b><br><small>${p.diabeteIpoglicemiaAttiva ? 'IPOGLICEMIA attiva' : p.diabeteIperglicemiaAttiva ? 'IPERGLICEMIA attiva' : 'Stabile'}</small></p>`;
-    }
-    if (p.diabeteTipoII) {
-        effettiHtml += `<p style="margin:8px 0; color:${p._diabeteInstabile ? '#e74c3c' : '#2ecc71'};">💉 <b>Insulina</b><br><small>Timer: ${(p.diabeteTimer/24).toFixed(1)}g ${p._diabeteInstabile ? '(INSTABILE - non curabile)' : ''}</small></p>`;
-    }
-
-    if (Object.values(p.timers).every(v => v <= 0)) effettiHtml += `<p style="color:#555;">Nessun effetto</p>`;
-    
-    // Mostra stati alterati ricevuti dal server
-    if (p.statiAlterati && p.statiAlterati.length > 0) {
-        effettiHtml += `<h4 style="color:#f1c40f; margin-top:15px; border-bottom:1px solid #333; padding-bottom:5px;">STATI ALTERATI</h4>`;
-        p.statiAlterati.forEach(s => {
-            effettiHtml += `<div style="margin-bottom:8px; padding:5px; background:#222; border-left:2px solid #f1c40f;">
-                <div style="font-weight:bold; color:#eee;">${s.nome || s.tipo}</div>
-                <div style="font-size:0.75rem; color:#aaa;">${s.descrizione || ''}</div>
-                <div style="font-size:0.7rem; color:#888;">${s.durata_minuti > 0 ? `Scadenza tra ${s.durata_minuti}m` : 'Permanente'}</div>
-            </div>`;
-        });
-    }
-
-    effettiHtml += `</div>`;
-
-    // 3. Render Finale Layout a 3 Colonne
-    modalContent.innerHTML = `
-        <h2 style="color:#ff0000; border-bottom:2px solid #ff0000; padding-bottom:10px;">${p.nome.toUpperCase()}</h2>
-        <div class="scheda-grid" style="display: grid; grid-template-columns: 320px 1fr 220px; gap: 20px;">
-            ${statsHtml}
-            <div class="bio-column" style="text-align:left;">
-                ${p.isRobot ? `
-                    <p>🤖 <b>PF Robotici:</b> ${p.robotPF} / ${p.robotPFMax} - <span style="color:${p.robotPF <= (p.robotPFMax*0.2) ? '#e74c3c' : '#f1c40f'}">${p.woundState}</span></p>
-                    ${getBarra(p.robotPF, p.robotPFMax, '#c0392b')}
-                    <p>🔋 <b>Batteria Arcana:</b> ${p.batteryHours.toFixed(1)}h / ${p.batteryHoursMax}h</p>
-                    <p>🏃‍♂️ <b>VELOCITÀ:</b> <span style="color:#2ecc71">${p.velocitaAttuale} m</span></p>
-                    <p>🛠️ <b>Riparazioni residue:</b> ${Math.max(0, (p.robotRepairTotalLimit || 50) - (p.robotRepairTotalDone || 0))} PF</p>
-                ` : `
-                    <p>❤️ <b>PF Reali:</b> ${p.puntiFeritaReali} / ${p.puntiFeritaRealiMax} - <span style="color:${p.puntiFeritaReali <= 2 ? '#e74c3c' : '#f1c40f'}">${p.woundState}</span></p>
-                    ${getBarra(p.puntiFeritaReali, p.puntiFeritaRealiMax, '#c0392b')}
-                    
-                    ${p.woundState !== "Illeso" && p.puntiFeritaReali > 0 ? `
-                        <div style="background: rgba(0,0,0,0.3); padding: 8px; border-radius: 4px; margin-top: 5px; font-size: 0.8rem; border-left: 3px solid #e74c3c;">
-                            
-                            <div style="margin-bottom: 4px;">
-                                <span style="color: #ffaa00;">⚠️ Peggioramento:</span> 
-                                ${p.woundTreated ? 
-                                    '<span style="color: #2ecc71;">Trattata (Timer sospeso)</span>' : 
-                                    `<b>${p.woundTimer.toFixed(1)}h</b> alla forma più grave`}
-                            </div>
-
-                            <div>
-                                <span style="color: #3498db;">🌱 Recupero Passivo:</span> 
-                                ${(!p.inSpedizione && (!p.azioneCorrente || p.azioneCorrente.tipo !== 'esplora')) ? 
-                                    `<b>${p.oreRiposoAccumulate.toFixed(1)}</b> / ${p.getOreNecessarieGuarigione()}h` : 
-                                    '<span style="color: #888;">In pausa (In movimento)</span>'}
-                            </div>
-                            
-                            <div style="font-size: 0.7rem; color: #888; margin-top: 4px; font-style: italic;">
-                                ${p.woundState === "Ferita lieve" ? "Possibile autoguarigione (70%)" : "Richiede cure per non peggiorare."}
-                            </div>
-                        </div>
-                    ` : ''}
-                `}
-
-                ${p.isRobot ? `
-                    <p>🏅 <b>COMPETENZA:</b> <span style="color:#f1c40f">+${p.getBonusCompetenza()}</span></p>
-                    <p>🔮 <b>MANA:</b> <span style="color:#9b59b6">${p.manaAttuale} / ${p.manaMax}</span> ${p.manaAttuale < 0 ? `<span style="color:#e74c3c;">(Overload -${Math.abs(p.manaAttuale)})</span>` : ''}</p>
-                ` : `
-                    <p>✨ <b>PF Fortuna:</b> ${p.puntiFortuna} / ${p.puntiFortunaMax}</p>
-                    ${getBarra(p.puntiFortuna, p.puntiFortunaMax, '#f1c40f')}
-                    <p style="font-size:0.85em; color:#aaa;">${p.woundEffectText}</p>
-                    <p>🏅 <b>COMPETENZA:</b> <span style="color:#f1c40f">+${p.getBonusCompetenza()}</span></p>
-                    <p>⚡ <b>STAMINA:</b> <span style="color:#3498db">${p.staminaAttuale} / ${p.staminaMax}</span></p>
-                    <p>🏃‍♂️ <b>VELOCITÀ:</b> <span style="color:#2ecc71">${p.velocitaAttuale} m</span></p>
-                    <p>🔮 <b>MANA:</b> <span style="color:#9b59b6">${p.manaAttuale} / ${p.manaMax}</span> ${p.manaAttuale < 0 ? `<span style="color:#e74c3c;">(Overload -${Math.abs(p.manaAttuale)})</span>` : ''}</p>
-                    <p style="font-size:0.85em; color:#aaa;">Caratteristica incantatore: <b>${p.getCastingAttribute ? p.getCastingAttribute() : 'N/A'}</b> (${p.getCastingModifier ? (p.getCastingModifier() >= 0 ? '+' : '') + p.getCastingModifier() : '0'})</p>
-                    ${p.livelloMagia > 0 ? `<p style="font-size:0.85em; color:#eee;">Incantesimi conosciuti: ${Object.entries(p.spellsKnown || {}).filter(([lv, count]) => count > 0).map(([lv, count]) => lv === '0' ? `${count} trucchetti` : `${count} lv${lv}`).join(' • ') || 'Nessuno'}</p>` : ''}
-                    <p>🏃 <b>FATICA TOTALE:</b> <span style="color:#e74c3c">${p.faticaTotale}</span></p>
-                    <p style="font-size:0.75em; color:#888;">${p.malusFaticaDettagliati.join(" • ")}</p>
-                `}
-                ${(() => {
-                    const pcaEntry = Object.entries(p.pca || {}).filter(([, v]) => v > 0);
-                    if (!pcaEntry.length) return '';
-                    return `<p style="margin-top:10px; font-size:0.85em; color:#aaa;"><b>PCA ARMI:</b></p>
-                        <div style="font-size:0.85em; color:#2ecc71; background:#111; padding:8px; border-radius:4px;">
-                            ${pcaEntry.map(([cat, val]) => `<div>${cat}: ${val.toFixed(1)}</div>`).join('')}
-                        </div>`;
-                })()}
-                 ${renderInventarioHtml(p)}
-                <hr style="border:0; border-top:1px solid #444; margin:15px 0;">
-                
-                <p style="font-size:0.85em; color:#aaa;"><b>COMPETENZE (LIVELLO 1):</b></p>
-                <div style="font-size:0.85em; color:#eee; background:#111; padding:8px; border-radius:4px; margin-bottom:12px;">
-                    ${(() => {
-                        const allSkills = Object.keys(SKILL_SYSTEM.semantics);
-                        const level1Skills = allSkills.filter(s => p.getSkillRating && p.getSkillRating(s) === 1);
-                        return level1Skills.length > 0 ? level1Skills.join(' • ') : 'Nessuna';
-                    })()}
-                </div>
-                
-                <p style="font-size:0.85em; color:#aaa;"><b>LIVELLO MEDICINA:</b> ${p.livelloMedicina} • <b>PM MEDICINA:</b> ${p.pmMedicina}</p>
-                ${(() => {
-                    const entries = Object.entries(p.apprendimento || {}).filter(([, punti]) => punti > 0);
-                    if (!entries.length) return '';
-                    return `<div style="margin-top:12px; background:#111; padding:10px; border:1px solid #333; border-radius:6px;">
-                        <div style="font-weight:bold; color:#f1c40f; margin-bottom:6px;">PROGRESSO STUDIO</div>
-                        ${entries.map(([materia, punti]) => `<div style="font-size:0.85rem; margin-bottom:4px;"><strong>${materia}:</strong> ${punti}/210 punti</div>`).join('')}
-                    </div>`;
-                })()}
-                
-                <div style="margin-top:12px; display:flex; gap:8px; margin-bottom:12px;">
-                    <div style="flex:1;">
-                        <p style="font-size:0.85em; color:#aaa; margin-bottom:4px;"><b>SVANTAGGI (-1)</b></p>
-                        <div style="background:#111; padding:8px; color:#ffaa00; min-height:40px; border-radius:4px; border: 1px solid #332200; font-size:0.85em;">
-                            ${(() => {
-                                const allSkills = Object.keys(SKILL_SYSTEM.semantics);
-                                const neg = allSkills.filter(s => p.getSkillRating && p.getSkillRating(s) === -1);
-                                return neg.length ? neg.join(' • ') : 'Nessuno';
-                            })()}
-                        </div>
-                    </div>
-                    <div style="flex:1;">
-                        <p style="font-size:0.85em; color:#aaa; margin-bottom:4px;"><b>DISASTRI (-2)</b></p>
-                        <div style="background:#111; padding:8px; color:#ff4444; min-height:40px; border-radius:4px; border: 1px solid #331111; font-size:0.85em;">
-                            ${(() => {
-                                const allSkills = Object.keys(SKILL_SYSTEM.semantics);
-                                const neg2 = allSkills.filter(s => p.getSkillRating && p.getSkillRating(s) === -2);
-                                return neg2.length ? neg2.join(' • ') : 'Nessuno';
-                            })()}
-                        </div>
-                    </div>
-                </div>
-                
-                ${(() => {
-                    const righeMalus = [];
-                    (p.perks || []).forEach(perk => {
-                        const pData = typeof perk === 'string' ? (window.findPerkData ? window.findPerkData(perk) : null) : perk;
-                        if (pData && pData.malusAbilita) {
-                            const m = pData.malusAbilita;
-                            righeMalus.push(`<div>${pData.nome}: <span style="color:#e74c3c;">${m.valore}</span> a tutte le prove di ${m.stat}${m.eccetto && m.eccetto.length ? ` (tranne ${m.eccetto.join(', ')})` : ''}</div>`);
-                        }
-                    });
-                    if (!righeMalus.length) return '';
-                    return `<p style="font-size:0.85em; color:#aaa; margin-top:12px; margin-bottom:4px;"><b>MALUS DA PERK:</b></p>
-                    <div style="font-size:0.85em; color:#eee; background:#111; padding:8px; border-radius:4px; margin-bottom:12px;">${righeMalus.join('')}</div>`;
-                })()}
-                <p style="font-size:0.85em; color:#aaa; margin-top:12px; margin-bottom:4px;"><b>MAESTRIE (LIVELLO 2):</b></p>
-                <div style="font-size:0.85em; color:#eee; background:#111; padding:8px; text-align:left; border-radius:4px;">
-                    ${(() => {
-                        const allSkills = Object.keys(SKILL_SYSTEM.semantics);
-                        const masters = allSkills.filter(s => p.getSkillRating && p.getSkillRating(s) === 2);
-                        return masters.length ? masters.map(skill => {
-                            const desc = SKILL_SYSTEM.masteryDescriptions[skill] || "Maestria acquisita (Nessuna descrizione presente).";
-                            return `<div style="margin-bottom: 6px; border-bottom: 1px solid #222; padding-bottom: 4px;"><strong style="color:#ff9800;">⭐ ${skill}:</strong> <span style="color:#ccc;">${desc}</span></div>`;
-                        }).join('') : 'Nessuna maestria di livello 2 acquisita.';
-                    })()}
-                </div>
-            </div>
-            ${effettiHtml}
-        </div>
-        <div class="modal-footer" style="margin-top:20px; display:flex; gap:10px;">
-            <button class="btn-hero" style="flex:1;" onclick="visualizzaPerk(${party.indexOf(p)})">COMPETENZE/PERK</button>
-            <button class="btn-hero" onclick="chiudiScheda()">CHIUDI</button>
-        </div>
-    `;
-
-    modal.style.display = 'block';
-}
-
-function chiudiScheda() { document.getElementById('modal-scheda').style.display = 'none'; }
-
-document.addEventListener('click', (ev) => {
-    const btn = ev.target.closest ? ev.target.closest('button') : null;
-    if (!btn) return;
-    if (btn.id === 'btn-player') return showPlayerAuth();
-    if (btn.id === 'btn-master') return showMasterAuth();
-    if (btn.id === 'btn-login') return loginUser();
-    if (btn.id === 'btn-register') return registerUser();
-    if (btn.id === 'btn-guest') return continueAsGuest();
-});
-
-async function renderCharacterList() {
-    const container = document.getElementById('lobby-characters');
-    if (!container) return;
-
-    const user = getCurrentUser();
-    if (!user) {
-        container.innerHTML = '<div style="color:#ccc;">Effettua il login per vedere i tuoi personaggi.</div>';
-        return;
-    }
-
-    const isMaster = user.role === 'master';
-
-    // 1. Recupera i personaggi dal server.
-    //    - Master: vede tutti (all=true), gli serve per gestire l'intera partita.
-    //    - Giocatore/Ospite: vede solo i propri, il server filtra già lato suo.
-    let allChars = [];
-    try {
-        const url = isMaster ? apiUrl('/api/characters?all=true') : apiUrl('/api/characters');
-        const res = await fetch(url, { headers: buildAuthHeaders() });
-        if (res.ok) {
-            const data = await res.json();
-            allChars = data.characters || [];
-        }
-    } catch (e) {
-        console.warn('Errore caricamento personaggi:', e);
-    }
-
-    // 2. Per i non-master, filtra comunque lato client come doppia sicurezza
-    let userChars = isMaster ? allChars : allChars.filter(c => c.user_id === user.id);
-    window._lobbyCharsById = window._lobbyCharsById || {};
-    userChars.forEach(c => { if (c.id) window._lobbyCharsById[c.id] = c; });
-
-    // 3. Aggiungi eventuali personaggi salvati SOLO in locale (mai mandati in gioco)
-    const localKey = `user_chars_${user.username}`;
-    const localNames = JSON.parse(localStorage.getItem(localKey) || '[]');
-    localNames.forEach(nome => {
-        if (!userChars.some(c => c.nome === nome)) {
-            const localDataRaw = localStorage.getItem(`personaggio_${encodeURIComponent(nome)}`);
-            if (localDataRaw) {
-                try {
-                    const localData = JSON.parse(localDataRaw);
-                    userChars.push({
-                        nome: nome,
-                        user_id: user.id,
-                        status: 'locale',
-                        data: localData,
-                        id: null
-                    });
-                } catch (e) { /* dati locali corrotti, ignora */ }
-            }
-        }
-    });
-
-    // 4. Separa vivi e morti
-    const vivi = userChars.filter(c => c.status !== 'morto');
-    const morti = userChars.filter(c => c.status === 'morto');
-
-    if (vivi.length === 0 && morti.length === 0) {
-        container.innerHTML = '<div style="color:#ccc;">Nessun personaggio trovato. Crea il primo con "Crea Personaggio".</div>';
-        return;
-    }
-
-    let html = '';
-
-    // 5. Render dei personaggi vivi
-     vivi.forEach(c => {
-    const isLocale = c.status === 'locale';
-    const isInAttesa = c.status === 'in_attesa';
-    const isOwner = c.user_id === user.id;
-    const canControl = isMaster || isOwner;
-    const isCaricatoOra = party.some(p => p.nome === c.nome);
-
-    // DEFINISCI statusBadge PRIMA di usarlo
-    let statusBadge;
-    if (isLocale) {
-        statusBadge = '<div style="font-size:0.85rem;color:#f1c40f;">🏠 Locale (non ancora in gioco)</div>';
-    } else if (isInAttesa) {
-        statusBadge = '<div style="font-size:0.85rem;color:#e67e22;">⏳ In attesa (nessun campo base assegnato)</div>';
-    } else if (isCaricatoOra) {
-        statusBadge = '<div style="font-size:0.85rem;color:#2ecc71;">✅ Attivo e caricato</div>';
-    } else {
-        statusBadge = '<div style="font-size:0.85rem;color:#3498db;">🟢 Attivo sul server</div>';
-    }
-
-    const ruoloDestinazione = isMaster ? 'Master' : (window.isGuestUser && window.isGuestUser() ? 'Ospite' : 'Giocatore');
-    const enterAction = isCaricatoOra
-    ? `entraSuCampoGiaCaricato(${c.id}, '${ruoloDestinazione}')`
-    : (isLocale ? `mandaInGiocoDaLobby('${c.nome}')`
-      : (isInAttesa ? `riattivaPersonaggioInAttesa('${c.nome}', ${c.id})`
-      : `entraInGiocoDaLobby('${c.nome}', ${c.id})`));
-    const btnLabel = isCaricatoOra ? 'In Gioco' : (isLocale || isInAttesa ? 'Manda in gioco' : 'Entra in gioco');
-
-    html += `
-        <div class="lobby-char" style="background:#0f0f0f; padding:8px; border:1px solid #222; display:flex; justify-content:space-between; align-items:center;">
-            <div><strong>${c.nome}</strong>${statusBadge}</div>
-            <div style="display:flex; gap:6px;">
-                ${canControl ? `
-                    <button class="btn-hero" ${isCaricatoOra ? 'style="background:#27ae60;"' : ''} onclick="${enterAction}">${btnLabel}</button>
-                    <button class="btn-hero" style="background:#8e44ad;" 
-        onclick="modificaPersonaggioConControllo('${c.nome.replace(/'/g, "\\'")}', ${c.id || 'null'}, ${isLocale}, ${isCaricatoOra})"> ✏️ Modifica </button>
-                    <button class="btn-hero" style="background:#c0392b;" onclick="eliminaPersonaggioLobby('${c.nome}', ${c.id}, true)">🗑️ Elimina</button>
-                ` : `
-                    <button class="btn-hero" disabled style="opacity:0.5; cursor:not-allowed;">Solo Visura</button>
-                `}
-            </div>
-        </div>
-    `;
-});
-
-    // 6. Render dei personaggi morti
-    morti.forEach(c => {
-        const isOwner = c.user_id === user.id;
-        const canControl = isMaster || isOwner;
-        const causa = c.data?.causaMorte || 'Ignota';
-        html += `
-            <div class="lobby-char" style="background:#1a0a0a; padding:8px; border:1px solid #442222; display:flex; justify-content:space-between; align-items:center;">
-                <div><strong>☠️ ${c.nome}</strong><div style="font-size:0.85rem;color:#ff4444;">Morto (${causa})</div></div>
-                <div style="display:flex; gap:6px;">
-                    ${canControl ? `<button class="btn-hero" style="background:#c0392b;" onclick="eliminaPersonaggioLobby('${c.nome}', ${c.id}, false)">🗑️ Elimina</button>` : ''}
-                </div>
-            </div>
-        `;
-    });
-
-    container.innerHTML = html;
-}
-
-window.entraSuCampoGiaCaricato = async function(id, ruolo) {
-    const p = party.find(x => x.id === id);
-    if (p && p.campoBaseId && (!window.campoBaseCorrente || window.campoBaseCorrente.id !== p.campoBaseId)) {
-        try {
-            const campi = await window.fetchCampiBase();
-            const nomeCampo = campi.find(c => c.id === p.campoBaseId)?.nome || '';
-            window.setCampoBaseCorrente({ id: p.campoBaseId, nome: nomeCampo });
-        } catch (e) {}
-    }
-    await showGameScreen(ruolo);
-    if (typeof window.ricaricaCampoCorrente === 'function') await window.ricaricaCampoCorrente();
-};
-
-window.mostraNotificaInAlto = mostraNotificaInAlto;
-window.apriScheda = apriScheda;
-window.chiudiScheda = chiudiScheda;
-window.visualizzaPerk = visualizzaPerk;
-window.passaTempoGlobale = typeof passaTempoGlobale === 'function' ? passaTempoGlobale : (window.passaTempoGlobale || undefined);
-window.chiudiModal = chiudiModal;
-window.renderMasterMagazzino = renderMasterMagazzino;
-window.renderCharacterList = renderCharacterList;
-window.aggiornaInterfaccia = aggiornaInterfaccia;
-window.initUI = initUI;
-window.getPerkCount = getPerkCount;
-window.allenamento = allenamento;
-window.scheduleAllenamento = scheduleAllenamento;
-window.togglePerk = togglePerk;
-window.assorbiMagia = assorbiMagia;
-window.completeAllenamento = completeAllenamento;
-window.hasPerk = hasPerk;
-window.rollDice = rollDice;
-window.rollDiceNotation = rollDiceNotation;
-window.pianificaAzione = pianificaAzione;
-window.puoIniziareAzione = puoIniziareAzione;
-window.getBarra = getBarra;
-window.applyPerkEffects = applyPerkEffects;
-window.entraInGioco = entraInGioco;
-window.rollD20WithAdv = rollD20WithAdv;
-window.inviaProposta = inviaProposta;
-window.accettaProposta = accettaProposta;
-window.registraAttaccoModal = registraAttaccoModal;
-window.rifiutaProposta = rifiutaProposta;
-window.renderProposte = renderProposte;
-window.verificaProposteInSospeso = verificaProposteInSospeso;
-window.party = party;

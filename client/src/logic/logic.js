@@ -27,23 +27,6 @@ export function fermaSincronizzazioneCompleta() {
     syncPartyInterval = null;
 }
 
-const _snapshotSync = new WeakMap();
-const snapshotPg = p => JSON.stringify(p, (k, v) => (k === 'updated_at' ? undefined : v));
-
-// Spinge il personaggio solo se è cambiato dall'ultima sincronizzazione
-export async function sincronizzaSeCambiato(p) {
-    const snap = snapshotPg(p);
-    if (!_snapshotSync.has(p)) { _snapshotSync.set(p, snap); return; } // prima volta: punto di partenza
-    if (_snapshotSync.get(p) === snap) return;
-    await sincronizzaPersonaggio(p);
-    _snapshotSync.set(p, snapshotPg(p));
-}
-
-export function fermaSincronizzazioneCompleta() {
-    if (syncPartyInterval) clearInterval(syncPartyInterval);
-    syncPartyInterval = null;
-}
-
 export async function syncPartyFromServer() {
     if (isSyncing) return;
     isSyncing = true;
@@ -1905,7 +1888,7 @@ castSpell(level, target = null) {
         const malTuttiMod = this.applicaEffettiMalattia('tuttiMod');
         if (malTuttiMod !== 0) {
             modFinale += malTuttiMod;
-            motivi.push(`Malattia (${malTuttiMod >= 0 ? '+' : ''}${malTuttiMod})`);
+            motivi.push(`Malattia (${malattiaMod >= 0 ? '+' : ''}${malattiaMod})`);
         }
          if (this.isRobot && this.biocarburanteDeficit) {
             modFinale -= 1;
@@ -2862,7 +2845,7 @@ castSpell(level, target = null) {
             }
         }
 
-// ==================== 5. RECUPERO STAMINA ====================
+        // ==================== 5. RECUPERO STAMINA ====================
         this.staminaRegenTimer++;
     let sogliaStamina = 2;
 
@@ -2928,7 +2911,7 @@ castSpell(level, target = null) {
                 this._spadaFolliaTimer = (this._spadaFolliaTimer || 0) + 1;
                 if (this._spadaFolliaTimer >= 6) {
                     this._spadaFolliaTimer = 0;
-                    const tiroMaledizione = (typeof rollDice === 'function') ? rollDice(1, 6) : (Math.floor(Math.random() * 6) + 1);
+                    const tiroMaledizione = (typeof rollDice === 'function' ? rollDice(1, 6) : Math.floor(Math.random() * 6) + 1);
                     this.follia = Math.min(20, this.follia + tiroMaledizione);
                     if (typeof this.aggiornaSintomiFollia === 'function') this.aggiornaSintomiFollia();
                     if (typeof window.mostraNotificaInAlto === 'function') {
@@ -3262,7 +3245,7 @@ castSpell(level, target = null) {
             this.malattia.oreCuraAccumulate = 0;
 
             if (typeof window.mostraNotificaInAlto === 'function') {
-                window.mostraNotificaInAlto(`${this.nome}: la malattia è peggiorata al grado ${this.malattia.grado}!`, 'pericolo', this.user_id);
+                window.mostraNotificaInAlto(`${this.nome}: la malattia è peggiorata al grado ${this.malattia.grado}!`, 'pericolo');
             }
             return true;
         }
