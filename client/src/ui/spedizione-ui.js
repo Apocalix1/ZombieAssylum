@@ -400,7 +400,8 @@ async function esplora(idx) {
         if (!confirm(`⚠️ Attenzione! ${leader.nome} ha lo zaino già pieno. Non potrà riportare alcun oggetto. Partire lo stesso?`)) return;
     }
         let edifici = [];
-    if (confirm('Vuoi scegliere gli edifici dalla mappa del campo?\nOK = Mappa, ANNULLA = inserimento manuale')) {
+    const usaMappa = confirm('Vuoi scegliere gli edifici dalla mappa del campo?\nOK = Mappa, ANNULLA = inserimento manuale');
+    if (usaMappa) {
         const scelti = await new Promise(resolve => {
             window.apriMappaCampo({
                 selezione: true,
@@ -408,8 +409,15 @@ async function esplora(idx) {
                 onChiudi: () => resolve(null)
             });
         });
+        if (scelti === null) {
+            // Chiusura/annulla esplicita nella mappa: annulla l'intera esplorazione.
+            return;
+        }
         if (scelti && scelti.length) {
             edifici = scelti.map(e => ({ nome: e.nome, x: e.x, y: e.y, sconosciuto: false, conosciutoDa: 0, zonaOscura: false }));
+        } else {
+            alert('Seleziona almeno un edificio oppure chiudi la mappa per annullare.');
+            return;
         }
     }
     if (!edifici.length) {
@@ -426,7 +434,10 @@ async function esplora(idx) {
             edifici.push({ nome, sconosciuto, conosciutoDa, zonaOscura });
         }
     }
-    const usaScassinare = confirm('Usare l\'incantesimo Scassinare durante l\'esplorazione?\n(+15% stato edificio, ma +8% rischio eventi negativi)');
+    const conosceScassinare = Array.isArray(leader.incantesimi) && leader.incantesimi.includes('Scassinare');
+    const usaScassinare = conosceScassinare
+        ? confirm('Usare l\'incantesimo Scassinare durante l\'esplorazione?\n(+15% stato edificio, ma +8% rischio eventi negativi)')
+        : false;
     const metaEsplorazione = { edifici, usaScassinare };
 
     const modRisposta = prompt(`Vuoi che ${leader.nome} esplori da solo o insieme ad altri?\nScrivi "SOLO" o "INSIEME"`, "SOLO");

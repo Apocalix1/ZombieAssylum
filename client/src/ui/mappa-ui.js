@@ -131,6 +131,9 @@ function ensureRoot() {
   rootEl.querySelector('#mappa-search').addEventListener('keydown', (event) => {
     if (event.key === 'Enter') onSearch();
   });
+  rootEl.querySelector('#mappa-search').addEventListener('input', (event) => {
+    aggiornaSuggerimentiRicercaMappa(event.target.value);
+  });
 
   canvas.addEventListener('wheel', (event) => {
     event.preventDefault();
@@ -417,7 +420,7 @@ function drawTile(data, viewport, cell) {
     ctx.fillRect(left, top, width, height);
   }
 
-    for (const e of edifici) {
+  for (const e of edifici) {
     const left = (e.x - viewport.startX) * cell;
     const top = (e.y - viewport.startY) * cell;
     const w = (e.w || 1) * cell, h = (e.h || 1) * cell;
@@ -455,6 +458,31 @@ function drawTile(data, viewport, cell) {
     ctx.fillStyle = '#f39c12';
     ctx.fillRect(cx - 3, cy - 3, 6, 6);
   }
+}
+
+function trovaEdificioInCache(x, y) {
+  for (const tile of MAPPA_STATO.tileCache.values()) {
+    for (const e of (tile.edifici || [])) {
+      const ex2 = e.x + (e.w || 1) - 1;
+      const ey2 = e.y + (e.h || 1) - 1;
+      if (x >= e.x && x <= ex2 && y >= e.y && y <= ey2) return e;
+    }
+  }
+  return null;
+}
+
+function suggerimentiNomeEdificio(query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  const nomi = new Set();
+  for (const tile of MAPPA_STATO.tileCache.values()) {
+    for (const e of (tile.edifici || [])) {
+      if (e.nome && e.nome.trim()) nomi.add(e.nome.trim());
+    }
+  }
+  return [...nomi]
+    .filter(n => !q || n.toLowerCase().includes(q))
+    .sort((a, b) => a.localeCompare(b, 'it'))
+    .slice(0, 20);
 }
 
 function drawGrid(viewport, cell) {
@@ -513,6 +541,14 @@ async function loadSelectionDetails(selected) {
       renderEdificioPanel(details.edificio, details.piani || []);
       return;
     }
+
+    const edificioLocale = trovaEdificioInCache(selected.x, selected.y);
+    if (edificioLocale?.id) {
+      const details = await fetch(apiUrl(`/api/mappa/edificio/${edificioLocale.id}`), { headers: buildAuthHeaders() }).then(r => r.json());
+      renderEdificioPanel(details.edificio, details.piani || []);
+      return;
+    }
+
     if (zona) {
       renderZonaPanel(zona);
       return;
@@ -692,6 +728,58 @@ async function onSearch() {
   });
 }
 
+function aggiornaSuggerimentiRicercaMappa(value) {
+  const query = String(value || '').trim();
+  const output = rootEl?.querySelector('#mappa-search-results');
+  if (!output) return;
+
+  if (!query || query.length < 2 || /^\d+:\d+(?::\d+)?$/.test(query)) {
+    if (!output.querySelector('.mappa-result')) {
+      output.style.display = 'none';
+      output.innerHTML = '';
+    }
+    return;
+  }
+
+  clearTimeout(MAPPA_STATO._searchSuggestTimer);
+  MAPPA_STATO._searchSuggestTimer = setTimeout(async () => {
+    try {
+      const r = await fetch(apiUrl(`/api/mappa/cerca?q=${encodeURIComponent(query)}`), { headers: buildAuthHeaders() });
+      const data = await r.json();
+      if (!r.ok) return;
+
+      const nomi = [...new Set((data.risultati || [])
+        .filter(item => item.tipo === 'edificio' && item.nome)
+        .map(item => item.nome))]
+        .slice(0, 6);
+
+      if (!nomi.length) {
+        if (!output.querySelector('.mappa-result')) {
+          output.style.display = 'none';
+          output.innerHTML = '';
+        }
+        return;
+      }
+
+      output.style.display = 'block';
+      output.innerHTML = `<div style="font-size:0.82rem; color:#aaa; margin-bottom:6px;">Forse cercavi:</div>` +
+        nomi.map(nome =>
+          `<span class="mappa-search-suggest" data-nome="${escapeHtml(nome)}" style="background:#2a2a2a; color:#f1c40f; padding:3px 8px; margin-right:6px; border-radius:4px; cursor:pointer; display:inline-block; margin-bottom:6px;">${escapeHtml(nome)}</span>`
+        ).join('');
+
+      output.querySelectorAll('.mappa-search-suggest').forEach(el => {
+        el.addEventListener('click', () => {
+          const input = rootEl.querySelector('#mappa-search');
+          input.value = el.dataset.nome || '';
+          onSearch();
+        });
+      });
+    } catch {
+      // fallback silenzioso: la ricerca principale resta disponibile
+    }
+  }, 180);
+}
+
 function centerTo(x, y) {
   const q = MAPPA_STATO.config.QUARTIERE;
   MAPPA_STATO.quarterX = clamp(Math.floor(x / q), 0, getQuarterMaxX());
@@ -808,6 +896,7 @@ function payloadEdificio(f) {
 
 function renderFormEdificio(f, opz) {
   normalizzaForm(f);
+  const nomiSuggeriti = suggerimentiNomeEdificio(f.nome);
   const pianiHtml = f.piani.map((p, i) => {
     const haQ = !!categoriaDef(p.categoria)?.qualita;
     return `
@@ -832,7 +921,12 @@ function renderFormEdificio(f, opz) {
   sidePanel.innerHTML = `
     <h3>${escapeHtml(opz.titolo)}</h3>
     <div style="display:grid; gap:8px;">
-      <label>Nome <input class="js-f" data-k="nome" value="${escapeHtml(f.nome)}" style="width:100%;"></label>
+      <label>Nome
+        <input class="js-f" data-k="nome" list="edificio-name-suggestions" value="${escapeHtml(f.nome)}" style="width:100%;">
+        <datalist id="edificio-name-suggestions">
+          ${nomiSuggeriti.map(n => `<option value="${escapeHtml(n)}"></option>`).join('')}
+        </datalist>
+      </label>
       <label>Tipo
         <select class="js-f" data-k="tipo">${TIPI_EDIFICIO_UI.map(([v, t]) => `<option value="${v}" ${v === f.tipo ? 'selected' : ''}>${t}</option>`).join('')}</select>
       </label>

@@ -342,7 +342,7 @@ function mostraPannelloBase(cella = null) {
 async function mostraDettaglio(e) {
   pannello.innerHTML = '<p>Caricamento...</p>';
   try {
-    const r = await fetch(apiUrl('/api/mappa/campo/edificio/${e.id}?${qs()}'),{ headers: buildAuthHeaders() });
+    const r = await fetch(apiUrl(`/api/mappa/campo/edificio/${e.id}?${qs()}`),{ headers: buildAuthHeaders() });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Errore');
     const righe = d.piani.map(p => {
